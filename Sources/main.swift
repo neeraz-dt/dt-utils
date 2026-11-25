@@ -2,10 +2,6 @@ import AppKit
 import UserNotifications
 import ServiceManagement
 
-extension NSFont {
-    var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
-}
-
 // MARK: - gh
 
 struct PRInfo: Decodable {
@@ -13,6 +9,7 @@ struct PRInfo: Decodable {
         let status: String?; let conclusion: String?; let state: String?
         var name: String? = nil, context: String? = nil   // check runs have a name, commit statuses a context
         var startedAt: String? = nil, completedAt: String? = nil
+        var isRunning: Bool { (status != nil && status != "COMPLETED") || state == "PENDING" || state == "EXPECTED" }
     }
     let number: Int
     let title: String
@@ -26,20 +23,7 @@ struct PRInfo: Decodable {
     struct Review: Decodable { struct Who: Decodable { let login: String }; let author: Who?; let state: String }
     var latestReviews: [Review]? = nil
 
-    // fail beats pending beats pass.
     func ci(required: Set<String> = []) -> String { ciOf(statusCheckRollup, required: required) }
-
-    var checksPending: Bool {
-        statusCheckRollup.contains {
-            ($0.status != nil && $0.status != "COMPLETED") || $0.state == "PENDING" || $0.state == "EXPECTED"
-        }
-    }
-}
-
-final class ManagedFlag: @unchecked Sendable {
-    private let lock = NSLock(); private var v = false
-    func set() { lock.lock(); v = true; lock.unlock() }
-    var value: Bool { lock.lock(); defer { lock.unlock() }; return v }
 }
 
 @discardableResult
@@ -57,14 +41,13 @@ func gh(_ args: [String]) async throws -> Data {
         // Read stderr alongside stdout (a full stderr pipe would block gh), and kill gh after 120s:
         // a hung gh would otherwise hold the check open and every later check would be skipped.
         let errRead = Task.detached { err.fileHandleForReading.readDataToEndOfFile() }
-        let timedOut = ManagedFlag()
-        let killer = DispatchWorkItem { if p.isRunning { timedOut.set(); p.terminate() } }
+        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: killer)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         let errData = await errRead.value
         p.waitUntilExit(); killer.cancel()
-        if timedOut.value {
-            throw NSError(domain: "gh", code: -1, userInfo: [NSLocalizedDescriptionKey: "gh timed out after 120s: gh \(args.prefix(2).joined(separator: " "))"])
+        if p.terminationReason == .uncaughtSignal {
+            throw NSError(domain: "gh", code: -1, userInfo: [NSLocalizedDescriptionKey: "gh timed out or was killed: gh \(args.prefix(2).joined(separator: " "))"])
         }
         guard p.terminationStatus == 0 else {
             throw NSError(domain: "gh", code: Int(p.terminationStatus), userInfo: [
@@ -75,7 +58,7 @@ func gh(_ args: [String]) async throws -> Data {
     }.value
 }
 
-// Inside PRQueue.app: real notifications under the app's own name. Run bare (swift run): osascript.
+// Inside PR Queue.app: real notifications under the app's own name. Run bare (swift run): osascript.
 func notify(_ text: String) {
     if Bundle.main.bundleIdentifier != nil {
         let c = UNMutableNotificationContent()
@@ -106,7 +89,7 @@ enum Action: Equatable {
     var isPause: Bool { if case .pause = self { return true } else { return false } }
 }
 
-// ci = required checks only (pass / pending / fail / none).
+// ci = required checks, or all checks if the branch requires none: pass / pending / fail / none.
 func decide(_ i: PRInfo, ci: String) -> Action {
     if i.state == "MERGED" { return .done }
     if i.state == "CLOSED" { return .pause("closed") }
@@ -156,9 +139,7 @@ func ciOf(_ all: [PRInfo.Check], required: Set<String>) -> String {
     if cs.contains(where: { failedStates.contains($0.conclusion ?? $0.state ?? "") }) { return "fail" }
     let seen = Set(cs.compactMap { $0.name ?? $0.context })
     if !required.isSubset(of: seen) { return "pending" }
-    if cs.contains(where: { ($0.status != nil && $0.status != "COMPLETED") || $0.state == "PENDING" || $0.state == "EXPECTED" }) {
-        return "pending"
-    }
+    if cs.contains(where: \.isRunning) { return "pending" }
     return cs.isEmpty ? "none" : "pass"
 }
 
@@ -184,8 +165,7 @@ func repoOf(_ url: String) -> String? {
     return parts.count >= 3 ? "\(parts[1])/\(parts[2])" : nil
 }
 
-struct Entry: Codable, Identifiable, Equatable {
-    var id: String { url }
+struct Entry: Codable {
     let url: String
     var base: String      // target branch; refreshed every check
     var title: String
@@ -221,19 +201,13 @@ func saveList<T: Encodable>(_ list: [T], _ file: URL, _ what: String) {
     catch { notify("Couldn't save the \(what): \(error.localizedDescription)") }
 }
 
-// Order only matters among PRs into the same branch, so moves swap with those.
-// to: -1 up, +1 down, nil to the top.
-func moved(_ list: [Entry], _ url: String, _ to: Int?) -> [Entry] {
+// Order only matters among PRs into the same branch, so moves swap with those. by: -1 up, +1 down.
+func moved(_ list: [Entry], _ url: String, _ by: Int) -> [Entry] {
     var l = list
     guard let base = l.first(where: { $0.url == url })?.base else { return l }
     let same = l.indices.filter { l[$0].base == base }
-    guard let pos = same.firstIndex(where: { l[$0].url == url }) else { return l }
-    if let to {
-        guard same.indices.contains(pos + to) else { return l }
-        l.swapAt(same[pos], same[pos + to])
-    } else if pos > 0 {
-        l.insert(l.remove(at: same[pos]), at: same[0])
-    }
+    guard let pos = same.firstIndex(where: { l[$0].url == url }), same.indices.contains(pos + by) else { return l }
+    l.swapAt(same[pos], same[pos + by])
     return l
 }
 
@@ -274,11 +248,6 @@ final class Queue {
             Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick() } }
         }
         Task { await tick() }
-        Task {
-            if let d = try? await gh(["api", "user", "-q", ".login"]) {
-                login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines); onChange()
-            }
-        }
     }
 
     private func save() { saveList(entries, file, "queue") }
@@ -303,7 +272,7 @@ final class Queue {
         }
     }
 
-    // For browsing: my open PRs everywhere, and every open PR in repos I have PRs in or queued.
+    // For Add PRs: open PRs in the repo (first 200); mine = the ones by login.
     var mine: [PRRef] = []
     var all: [PRRef] = []
     // The one repo the app browses and accepts PRs from. Change it from the menu.
@@ -312,10 +281,12 @@ final class Queue {
     }
 
     func refreshBrowse() async {
-        func list(_ fields: String, _ extra: [String] = []) async -> Data? {
-            try? await gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", fields] + extra)
+        func list(_ fields: String) async -> Data? {
+            try? await gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", fields])
         }
-        struct U: Decodable { let url: String }
+        if login == nil, let d = try? await gh(["api", "user", "-q", ".login"]) {
+            login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard let d = await list("url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"),
               var prs = try? JSONDecoder().decode([PRRef].self, from: d) else { return }
         var required: [String: Set<String>?] = [:]
@@ -324,10 +295,7 @@ final class Queue {
             if case let req?? = required[prs[k].baseRefName ?? ""] { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: req) }
         }
         all = prs
-        if let m = await list("url", ["--author", "@me"]), let urls = try? JSONDecoder().decode([U].self, from: m) {
-            let mineURLs = Set(urls.map(\.url))
-            mine = prs.filter { mineURLs.contains($0.url) }
-        }
+        mine = prs.filter { $0.author?.login == login }
         onChange()
     }
 
@@ -344,10 +312,9 @@ final class Queue {
         } catch { notify("Can't add \(url): \(error.localizedDescription)") }
     }
 
-    func move(_ e: Entry, _ to: Int?) { entries = moved(entries, e.url, to); Task { await tick() } }
+    func move(_ e: Entry, _ by: Int) { entries = moved(entries, e.url, by); Task { await tick() } }
 
     func remove(_ e: Entry) { entries.removeAll { $0.url == e.url } }
-    func retry(_ e: Entry) { set(e.url) { $0.paused = false; $0.status = "queued" }; Task { await tick() } }
 
     private func set(_ url: String, _ f: (inout Entry) -> Void) {
         if let k = entries.firstIndex(where: { $0.url == url }) { f(&entries[k]) }
@@ -412,14 +379,13 @@ final class Queue {
             // nil = first check after adding; don't announce an approval that was already there.
             if let old = e.review, old != "APPROVED", i.reviewDecision == "APPROVED" { notify("Approved: \(e.title)") }
             let runs = latestRuns(i.statusCheckRollup)
-            let running = runs.filter { ($0.status != nil && $0.status != "COMPLETED") || $0.state == "PENDING" }
             let iso = ISO8601DateFormatter()
             set(e.url) {
                 $0.base = i.baseRefName; $0.review = i.reviewDecision ?? ""; $0.ci = ci
                 $0.approvers = (i.latestReviews ?? []).filter { $0.state == "APPROVED" }.compactMap { $0.author?.login }
                 $0.failedChecks = runs.filter { failedStates.contains($0.conclusion ?? $0.state ?? "") }
                     .compactMap { c in (c.name ?? c.context).map { required?.contains($0) == true ? $0 : "\($0) (not required)" } }
-                $0.ciSince = running.compactMap { $0.startedAt.flatMap(iso.date(from:)) }.min()
+                $0.ciSince = runs.filter(\.isRunning).compactMap { $0.startedAt.flatMap(iso.date(from:)) }.min()
             }
             // Pauses are all automatic, so lift one once GitHub no longer gives a reason for it.
             if e.paused, required != nil, !decide(i, ci: ci).isPause { set(e.url) { $0.paused = false; $0.status = "queued" } }
@@ -432,11 +398,11 @@ final class Queue {
                 for e in group { set(e.url) { $0.status = "error: couldn't read required checks for \(base)" } }
                 continue
             }
-            // Merged, closed, conflicts, failed checks: handle on every PR, not just the one picked.
+            // Merged or paused (closed, draft, conflict, failed check, changes requested): every PR, not just the one picked.
             var live: [(e: Entry, i: PRInfo, a: Action)] = []
             for e in group {
                 guard let i = infos[e.url] else { set(e.url) { $0.status = "error: gh pr view failed" }; continue }
-                switch decide(i, ci: e.ci ?? i.ci()) {
+                switch decide(i, ci: e.ci ?? "unknown") {
                 case .done: recordMerge(e, byApp: false)
                 case .pause(let why): set(e.url) { $0.paused = true; $0.status = why }; notify("Paused \(e.title): \(why)")
                 case let a: live.append((e, i, a))
@@ -670,7 +636,7 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     // A PR row with inline buttons. Clicks on controls inside a row view don't close the menu,
     // unlike plain menu items, so you can reorder several times in one go.
-    private enum Op: Int { case up, down, retry, remove }
+    private enum Op: Int { case up, down, remove }
 
     private func rowView(_ e: Entry, up: Bool, down: Bool) -> NSView {
         // One line, cut with "…". Styled text carries its own wrapping, so set it on the text too.
@@ -695,7 +661,6 @@ final class MenuController: NSObject, NSMenuDelegate {
             return b
         }
         var buttons: [NSView] = []
-        if e.paused { buttons.append(button("arrow.clockwise", .retry, "Retry")) }
         if up || down {
             buttons += [button("chevron.up", .up, "Move up", up), button("chevron.down", .down, "Move down", down)]
         }
@@ -726,7 +691,6 @@ final class MenuController: NSObject, NSMenuDelegate {
         switch Op(rawValue: b.tag) {
         case .up: q.move(e, -1)
         case .down: q.move(e, 1)
-        case .retry: q.retry(e)
         case .remove: q.dismiss(e)
         case nil: break
         }
@@ -742,7 +706,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     // Approval dot + CI mark, the same in queue rows and the Add PRs lists.
     private func indicators(review: String?, ci: String?) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        out.append(dot(Self.reviewColor[review ?? "?"] ?? .tertiaryLabelColor))
+        out.append(NSAttributedString(string: "●", attributes: [.foregroundColor: Self.reviewColor[review ?? "?"] ?? .tertiaryLabelColor]))
         out.append(NSAttributedString(string: " "))
         if ci == "pending" {
             // A clock, not "…", which reads like a cut-off title.
@@ -754,14 +718,14 @@ final class MenuController: NSObject, NSMenuDelegate {
             out.append(NSAttributedString(attachment: clock))
         } else {
             let (mark, color) = Self.ciMark[ci ?? "?"] ?? ("–", .tertiaryLabelColor)
-            out.append(NSAttributedString(string: mark, attributes: [.foregroundColor: color, .font: NSFont.menuFont(ofSize: 0).bold]))
+            out.append(NSAttributedString(string: mark, attributes: [.foregroundColor: color, .font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]))
         }
         return out
     }
 
     private func rowTitle(_ e: Entry) -> NSAttributedString {
         let t = short(e.title, max: nil)
-        // ⚠ only when a person has to look: the dot, ✓/✗ and ⏸ cover everything else. Reason is in the hover text.
+        // ⚠ only when a person has to look: the dot, CI mark and ⏸ cover everything else. Reason is in the hover text.
         let needsLook = ["conflict", "draft", "closed", "error", "blocked: unknown"].contains { e.status.hasPrefix($0) }
         let out = NSMutableAttributedString()
         out.append(indicators(review: e.review, ci: e.ci))
@@ -777,13 +741,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         "APPROVED": .systemGreen, "CHANGES_REQUESTED": .systemRed, "REVIEW_REQUIRED": .systemYellow, "": .systemGreen]
     // Required CI: ✓ passed, ✗ failed, clock running, – none / not fetched yet.
     static let ciMark: [String: (String, NSColor)] = [
-        "pass": ("✓", .systemGreen), "fail": ("✗", .systemRed)]   // pending draws a clock
+        "pass": ("✓", .systemGreen), "fail": ("✗", .systemRed)]
     static let reviewText = ["APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
                              "REVIEW_REQUIRED": "review required", "": "no review required"]
-
-    private func dot(_ c: NSColor) -> NSAttributedString {
-        NSAttributedString(string: "●", attributes: [.foregroundColor: c])
-    }
 
     private func action(_ title: String, _ sel: Selector, _ url: String? = nil) -> NSMenuItem {
         let m = NSMenuItem(title: title, action: sel, keyEquivalent: "")
@@ -835,7 +795,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 }
 
-// MARK: - Entry
+// MARK: - Self-test and main
 
 func selfTest() {
     func pr(_ s: String, state: String = "OPEN", checks: [PRInfo.Check] = [], review: String? = nil) -> PRInfo {
@@ -876,12 +836,11 @@ func selfTest() {
     assert(repoOf("https://github.com/DrivetrainAi/tesseract/pull/6800") == "DrivetrainAi/tesseract")
     let q = [("a", "main"), ("x", "pre"), ("b", "main"), ("c", "main")].map { Entry(url: $0.0, base: $0.1, title: $0.0) }
     func urls(_ l: [Entry]) -> String { l.map(\.url).joined() }
-    assert(urls(moved(q, "c", nil)) == "caxb")   // to top of main: c,a,b
     assert(urls(moved(q, "b", -1)) == "bxac")    // up skips the preprod PR
     assert(urls(moved(q, "a", 1)) == "bxac")
     assert(urls(moved(q, "a", -1)) == "axbc")    // already first
     assert(urls(moved(q, "c", 1)) == "axbc")     // already last
-    assert(urls(moved(q, "x", nil)) == "axbc")   // only PR on its branch
+    assert(urls(moved(q, "x", 1)) == "axbc")     // only PR on its branch
     let build = PRInfo.Check(status: "IN_PROGRESS", conclusion: nil, state: nil, name: "Build")
     let title = PRInfo.Check(status: "COMPLETED", conclusion: "SUCCESS", state: nil, name: "title")
     let sher = PRInfo.Check(status: "COMPLETED", conclusion: "FAILURE", state: nil, name: "Sherlock")
@@ -908,7 +867,7 @@ if CommandLine.arguments.contains("--selftest") {
         exit(0)
     }
     let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
+    app.setActivationPolicy(.accessory)   // no Dock icon when run bare; the app bundle gets this from LSUIElement
     let notes = NotificationDelegate()
     if Bundle.main.bundleIdentifier != nil {
         UNUserNotificationCenter.current().delegate = notes
