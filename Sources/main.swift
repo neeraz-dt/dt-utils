@@ -292,22 +292,36 @@ final class Queue {
         if login == nil, let d = try? await gh(["api", "user", "-q", ".login"]) {
             login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        // My PRs first, since that's the section used most: ~1.8s for mine vs ~4.7s for all open PRs.
+        if let m = await listPRs(["--author", "@me"]) {
+            mine = m; browseLoaded = true; onChange()
+            mine = await withCI(m); onChange()
+        }
+        guard let prs = await listPRs([]) else { return }
+        all = prs; browseLoaded = true; onChange()
+        all = await withCI(prs); onChange()
+    }
+
+    private func listPRs(_ extra: [String]) async -> [PRRef]? {
         guard let d = try? await gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json",
-                                     "url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"]),
-              var prs = try? JSONDecoder().decode([PRRef].self, from: d) else { return }
-        // Show the PRs now; CI marks follow once the branches' required checks are in.
-        all = prs; mine = prs.filter { $0.author?.login == login }; browseLoaded = true; onChange()
-        let bases = Set(prs.compactMap(\.baseRefName))
+                                     "url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"] + extra)
+        else { return nil }
+        return try? JSONDecoder().decode([PRRef].self, from: d)
+    }
+
+    // CI marks need each target branch's required checks; look up all branches at once.
+    private func withCI(_ prs: [PRRef]) async -> [PRRef] {
         let required = await withTaskGroup(of: (String, Set<String>?).self) { g in
-            for b in bases { g.addTask { await (b, self.requiredChecks(self.repo, b)) } }   // all branches at once
+            for b in Set(prs.compactMap(\.baseRefName)) { g.addTask { await (b, self.requiredChecks(self.repo, b)) } }
             var r: [String: Set<String>?] = [:]
             for await (b, names) in g { r[b] = names }
             return r
         }
+        var prs = prs
         for k in prs.indices {
             if case let req?? = required[prs[k].baseRefName ?? ""] { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: req) }
         }
-        all = prs; mine = prs.filter { $0.author?.login == login }; onChange()
+        return prs
     }
 
     func add(_ raw: String, check: Bool = true) async {
