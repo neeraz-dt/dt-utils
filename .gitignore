@@ -6,3 +6,5 @@ processed.tsv
 log.md
 .poll.lock/
 .DS_Store
+app/.build/
+app/build/

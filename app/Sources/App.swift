@@ -1,0 +1,285 @@
+import AppKit
+import Combine
+import UserNotifications
+
+// Native NSMenu in the menu bar (rounded, translucent, hover highlight, submenus) — the
+// SwiftUI MenuBarExtra window looked like a plain panel.
+@main @MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+    static func main() {
+        let app = NSApplication.shared
+        let d = AppDelegate()
+        app.delegate = d
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+
+    private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let menu = NSMenu()
+    private var sub: AnyCancellable?
+    private var store: Store { Store.shared }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let c = UNUserNotificationCenter.current()
+        c.delegate = self
+        c.setNotificationCategories([UNNotificationCategory(
+            identifier: "TICKET",
+            actions: [UNNotificationAction(identifier: "START", title: "Start Claude session", options: [.foreground]),
+                      UNNotificationAction(identifier: "REMIND", title: "Remind me in 1 hour", options: []),
+                      UNNotificationAction(identifier: "OPEN", title: "Open in Linear", options: [.foreground])],
+            intentIdentifiers: [])])
+        c.requestAuthorization(options: [.alert, .sound]) { ok, err in
+            NSLog("oncall-critical: notification authorization ok=\(ok) error=\(String(describing: err))")
+            Task { @MainActor in
+                if let err { Store.shared.error = "Notifications: \(err.localizedDescription)" }
+                Store.shared.checkNotifications()
+            }
+        }
+
+        menu.delegate = self
+        status.menu = menu
+        // Store publishes before the change lands; rebuild on the next turn.
+        sub = store.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.render() } }
+        render()
+        store.begin()
+    }
+
+    func menuWillOpen(_ m: NSMenu) {
+        store.checkNotifications()   // permission may have changed in System Settings
+        Task { await store.refresh() }
+    }
+
+    // MARK: menu bar button
+
+    private func render() {
+        renderButton()
+        renderMenu()
+    }
+
+    private func renderButton() {
+        guard let b = status.button else { return }
+        let new = store.group(.new).count
+        let (symbol, count): (String, Int?) =
+            store.offline ? ("wifi.slash", nil)
+            : store.creds == nil || (store.error != nil && store.tickets.isEmpty) ? ("exclamationmark.shield", nil)
+            : new > 0 ? ("exclamationmark.triangle.fill", new)
+            : ("checkmark.shield", store.group(.progress).count)
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "On-call Critical")
+        b.image?.isTemplate = true
+        b.imagePosition = .imageLeading
+        b.title = count.map { " \($0)" } ?? ""
+        b.toolTip = summary
+    }
+
+    private var summary: String {
+        "\(store.group(.new).count) new · \(store.group(.progress).count) in progress · \(store.group(.waiting).count) waiting · \(store.group(.done).count) done this week"
+    }
+
+    // MARK: menu
+
+    private func renderMenu() {
+        menu.removeAllItems()
+        if store.creds == nil {
+            menu.addItem(info("Not logged in to Linear"))
+            menu.addItem(.separator())
+            menu.addItem(Item("Log in with API key…") { [weak self] in self?.askAPIKey() })
+            menu.addItem(Item("Log in with Linear (OAuth)…") { [weak self] in self?.askOAuth() })
+        } else {
+            menu.addItem(info(summary, size: 11))
+            if store.tickets.isEmpty, store.updated != nil {
+                menu.addItem(info("No Critical tickets assigned to you"))
+            }
+            for g in [Ticket.Group.new, .progress, .waiting] where !store.group(g).isEmpty {
+                menu.addItem(.separator())
+                store.group(g).forEach { menu.addItem(row($0)) }
+            }
+            let done = store.group(.done)
+            if !done.isEmpty {
+                menu.addItem(.separator())
+                let d = NSMenuItem(title: "Done this week (\(done.count))", action: nil, keyEquivalent: "")
+                d.image = Self.dot(.systemGreen)
+                d.submenu = NSMenu()
+                done.forEach { d.submenu?.addItem(row($0)) }
+                menu.addItem(d)
+            }
+        }
+        if store.offline {
+            menu.addItem(.separator())
+            menu.addItem(info("Offline · showing the last list"))
+        }
+        if store.notificationsOff {
+            menu.addItem(.separator())
+            menu.addItem(Item("Notifications are off · turn on…", symbol: "bell.slash") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+            })
+        }
+        if let e = store.error {
+            menu.addItem(.separator())
+            let i = info(e)
+            i.attributedTitle = NSAttributedString(string: e, attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.menuFont(ofSize: 12)])
+            menu.addItem(i)
+        }
+        menu.addItem(.separator())
+        if store.creds != nil {
+            let who = store.viewer.isEmpty ? "Linear" : store.viewer
+            let when = store.updated.map { " · updated \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? ""
+            menu.addItem(info(who + when, size: 11))
+        }
+        menu.addItem(Item("Refresh", key: "r", symbol: "arrow.clockwise") { [weak self] in Task { await self?.store.refresh() } })
+        let test = Item("Send test notification", key: "r", symbol: "bell") { [weak self] in self?.store.testNotification() }
+        test.keyEquivalentModifierMask = [.command, .option]
+        test.isAlternate = true   // shows in place of Refresh while ⌥ is held
+        menu.addItem(test)
+        let login = Item("Launch at login") { [weak self] in self?.store.launchAtLogin.toggle() }
+        login.state = store.launchAtLogin ? .on : .off
+        menu.addItem(login)
+        if store.creds != nil { menu.addItem(Item("Log out of Linear") { [weak self] in self?.store.logout() }) }
+        menu.addItem(Item("Quit", key: "q") { NSApp.terminate(nil) })
+    }
+
+    private func row(_ t: Ticket) -> NSMenuItem {
+        let i = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let s = NSMutableAttributedString(string: (t.tenant ?? t.id) + "  ",
+                                          attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .semibold)])
+        s.append(NSAttributedString(string: t.short.clip(52), attributes: [.font: NSFont.menuFont(ofSize: 0)]))
+        i.attributedTitle = s
+        i.image = Self.dot(Self.color(t.group))
+        i.toolTip = "\(t.title)\n\(t.id) · \(t.state.name) · created \(t.age)\(t.bot ? " · bot commented" : "")"
+        let running = store.running.contains(t.id)
+        let remindAt = store.reminders[t.id].map { Self.time($0) }
+        let badge = [running ? "running" : nil, remindAt.map { "⏰ \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        if !badge.isEmpty { i.badge = NSMenuItemBadge(string: badge) }
+
+        let m = NSMenu()
+        m.addItem(info(t.title.clip(90), size: 12))
+        m.addItem(info("\(t.id) · \(t.state.name) · created \(t.age)\(t.bot ? " · bot commented" : "")", size: 11))
+        m.addItem(.separator())
+        if t.group != .done {
+            let (title, symbol) = running ? ("Go to Claude session", "terminal")
+                : store.started[t.id] != nil ? ("Resume Claude session", "arrow.uturn.forward") : ("Start Claude session", "play.fill")
+            m.addItem(Item(title, symbol: symbol) { [weak self] in self?.store.startOrResume(t.id) })
+        }
+        m.addItem(Item("Open in Linear", symbol: "arrow.up.right.square") { [weak self] in self?.store.open(t) })
+        if t.group != .done {
+            m.addItem(.separator())
+            if let at = remindAt {
+                m.addItem(info("Reminder at \(at)", size: 12))
+                m.addItem(Item("Cancel reminder", symbol: "bell.slash") { [weak self] in self?.store.cancelReminder(t.id) })
+            }
+            let r = NSMenuItem(title: remindAt == nil ? "Remind me" : "Change reminder", action: nil, keyEquivalent: "")
+            r.image = NSImage(systemSymbolName: "alarm", accessibilityDescription: nil)
+            r.submenu = NSMenu()
+            // Each option has a short ⌥ alternate.
+            for (label, secs, alt, altSecs): (String, TimeInterval, String?, TimeInterval) in [("In 30 minutes", 1800, "In 5 minutes", 300),
+                                                ("In 1 hour", 3600, "In 10 minutes", 600),
+                                                ("In 3 hours", 10800, "In 15 minutes", 900),
+                                                ("Tomorrow 9:00", Store.untilTomorrowMorning, nil, 0)] {
+                r.submenu?.addItem(Item(label) { [weak self] in self?.store.remind(id: t.id, title: t.title, url: t.url, in: secs) })
+                guard let alt else { continue }
+                let short = Item(alt) { [weak self] in self?.store.remind(id: t.id, title: t.title, url: t.url, in: altSecs) }
+                short.keyEquivalentModifierMask = .option
+                short.isAlternate = true
+                r.submenu?.addItem(short)
+            }
+            m.addItem(r)
+        }
+        i.submenu = m
+        return i
+    }
+
+    private static func time(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDateInToday(d) ? "h:mm a" : "EEE h:mm a"
+        return f.string(from: d)
+    }
+
+    private func info(_ s: String, size: CGFloat = 13) -> NSMenuItem {
+        let i = NSMenuItem(title: s, action: nil, keyEquivalent: "")
+        i.attributedTitle = NSAttributedString(string: s, attributes: [.font: NSFont.menuFont(ofSize: size), .foregroundColor: NSColor.secondaryLabelColor])
+        i.isEnabled = false
+        return i
+    }
+
+    private static func color(_ g: Ticket.Group) -> NSColor {
+        switch g { case .new: .systemRed; case .progress: .systemOrange; case .waiting: .systemGray; case .done: .systemGreen }
+    }
+
+    // Non-template image, so the menu keeps its color.
+    private static func dot(_ c: NSColor) -> NSImage {
+        let img = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { r in
+            c.setFill(); NSBezierPath(ovalIn: r.insetBy(dx: 1, dy: 1)).fill(); return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
+    // MARK: login dialogs (menus can't hold text fields)
+
+    private func ask(_ title: String, _ text: String, secure: Bool, value: String = "") -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
+        let f: NSTextField = secure ? NSSecureTextField() : NSTextField()
+        f.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
+        f.stringValue = value
+        a.accessoryView = f
+        a.window.initialFirstResponder = f
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let v = f.stringValue.trimmingCharacters(in: .whitespaces)
+        return v.isEmpty ? nil : v
+    }
+
+    private func askAPIKey() {
+        guard let k = ask("Linear API key", "Linear → Settings → Security & access → API keys. Stored in your Keychain.", secure: true) else { return }
+        Task { await store.useKey(k) }
+    }
+
+    private func askOAuth() {
+        guard let id = ask("Linear OAuth client ID",
+                           "A Linear admin registers the app once (Settings → API → OAuth applications) with callback URL \(LinearAuth.redirect).",
+                           secure: false, value: store.clientID) else { return }
+        store.clientID = id
+        Task { await store.login() }
+    }
+
+    // MARK: notifications
+
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {
+        let info = r.notification.request.content.userInfo
+        guard let id = info["id"] as? String else { return }
+        let urlString = info["url"] as? String ?? ""
+        let title = info["title"] as? String ?? id
+        let action = r.actionIdentifier
+        await MainActor.run {
+            switch action {
+            case "START": Store.shared.startOrResume(id)
+            case "REMIND": Store.shared.remind(id: id, title: title, url: urlString, in: 3600)
+            case UNNotificationDismissActionIdentifier: break
+            default: if let u = URL(string: urlString) { NSWorkspace.shared.open(u) }
+            }
+        }
+    }
+}
+
+// Menu item with a closure action.
+final class Item: NSMenuItem {
+    private let run: () -> Void
+    init(_ title: String, key: String = "", symbol: String? = nil, _ run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: title, action: #selector(fire), keyEquivalent: key)
+        target = self
+        if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+    }
+    required init(coder: NSCoder) { fatalError() }
+    @objc private func fire() { run() }
+}
+
+extension String {
+    func clip(_ n: Int) -> String { count > n ? String(prefix(n - 1)) + "…" : self }
+}

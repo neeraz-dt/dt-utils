@@ -1,106 +1,82 @@
 # oncall-critical
 
-Every 15 minutes, launchd runs `poll.zsh`. It checks Linear for **Critical** tickets that are assigned
-to me and were created in the last 7 days. For each new one, it shows a native macOS alert:
+A macOS menu-bar app that connects my **Critical** Linear tickets to Claude sessions. It
+shows where each ticket stands, sends a notification for each new one, and starts or resumes a
+Claude session named after the ticket in Ghostty. Linear owns the tickets, the `/oncall-critical`
+skill owns triage, and Ghostty owns the terminal. The app only connects them, and uses no Claude
+tokens while idle.
 
-- **Start** opens a new tab in the Ghostty window that has the most tabs (a new window if none is
-  open) and runs `claude -n ENG-X '/oncall-critical ENG-X'`. Resume later with `claude --resume ENG-X`.
-- **Later** asks again on the next run. Leaving the dialog alone for 10 minutes also counts as Later.
-- **Skip** never asks about that ticket again.
+## What it shows
 
-Nothing starts without a click. Polling uses no Claude tokens.
+The menu-bar icon shows **⚠ N** when N tickets are new (not yet started). When nothing is new, it shows a
+shield with the number in progress, and a crossed-out Wi-Fi icon while offline.
 
-## Needs
-
-- macOS, zsh, `curl`, `jq`, Ghostty 1.4+ (for AppleScript support), and the `claude` CLI.
-- `LINEAR_API_KEY` exported in `~/.dtsecrets`.
-- The `/oncall-critical` Claude skill in `~/.claude/skills/oncall-critical/`. It is not in this repo.
-- This repo cloned to `~/drivetrain/oncall-critical`. The script reads and writes its state there.
-
-## Install the launchd job
-
-```zsh
-cat > ~/Library/LaunchAgents/ai.drivetrain.oncall-critical.plist <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>ai.drivetrain.oncall-critical</string>
-  <key>ProgramArguments</key>
-  <array><string>/bin/zsh</string><string>$HOME/drivetrain/oncall-critical/poll.zsh</string></array>
-  <key>StartInterval</key><integer>900</integer>
-  <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>$HOME/drivetrain/oncall-critical/launchd.out</string>
-  <key>StandardErrorPath</key><string>$HOME/drivetrain/oncall-critical/launchd.out</string>
-</dict>
-</plist>
-EOF
-plutil -lint ~/Library/LaunchAgents/ai.drivetrain.oncall-critical.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.drivetrain.oncall-critical.plist
-```
-
-launchd does not expand `~` or `$HOME`, so the heredoc writes in the full path.
-
-The first time you click Start, macOS asks whether the poller may control Ghostty. Allow it, or no tab
-will open.
-
-## Check and test
-
-```zsh
-./poll.zsh --list      # what Linear returns and which tickets are new; no dialog
-./poll.zsh --dry-run   # real tickets, all treated as new; shows the dialogs, opens and records nothing
-tail poll.log          # one line per run
-launchctl print gui/$(id -u)/ai.drivetrain.oncall-critical | grep -E 'state|last exit'
-```
-
-Edits to `poll.zsh` apply on the next run. There is nothing to reload.
-
-## Menu bar (SwiftBar)
-
-`swiftbar/oncall.2m.zsh` adds a ⚠ icon to the menu bar. The number next to it is how many tickets are new
-(not yet started); when nothing is new, a shield icon shows the number in progress. The plugin covers
-Engineering and Product Critical tickets **assigned to me**, created in the last 14 days, plus those
-completed in the last 7 days. It refreshes every 2 minutes.
-
-One line per ticket: a dot, the tenant, and a short title.
+The menu lists Critical tickets **assigned to me** in Engineering and Product: open ones created
+in the last 14 days, plus those completed in the last 7. Duplicate, Canceled, Parked, Backlog and Future
+states are hidden.
 
 | Dot | State |
 |---|---|
 | 🔴 | new (Triage, Todo) |
 | 🟠 | in progress (In Progress, In Review) |
-| ⏳ | waiting (Dev/QA Verification, handover) |
-| ✅ | done this week (submenu) |
+| ⚪ | waiting (Dev/QA Verification, handover) |
+| 🟢 | done this week (submenu) |
 
-- **Hover** over a ticket for its submenu: ID, state, age and whether the bot commented, then
-  ▶️ **Start / Resume Claude session** and 🔗 **Open in Linear**. Clicking the ticket line itself opens Linear.
-- ▶️ runs `poll.zsh --open ENG-X`, which opens a Ghostty tab. It resumes the session if one was started before
-  (`asked.tsv`); otherwise it starts `/oncall-critical ENG-X`. Starting also counts as answered, so the alert
-  doesn't ask about that ticket again.
-- Duplicate, Canceled, Parked, Backlog and Future states are hidden.
+Each row shows the dot, the **tenant** and a short title, plus a **running** badge while its Claude session
+is live. Hover a row for its submenu:
 
-Colors are emoji because SwiftBar draws SF Symbols in menus as plain white.
+- the full title, and `ENG-X · state · age · bot commented`;
+- **Start / Resume / Go to Claude session**:
+  - **Start** opens a new tab in the Ghostty window that has the most tabs, in `~/drivetrain/tesseract`,
+    running `claude -n ENG-X '/oncall-critical ENG-X'`;
+  - **Resume** runs `claude --resume ENG-X`;
+  - **Go to** jumps to the tab where that session is already running;
+- **Open in Linear**.
+- **Remind me** (in 30 min, 1 h or 3 h, or tomorrow at 9:00) schedules a notification for that ticket. Hold ⌥ for
+  short ones: 5, 10 or 15 min.
+  The row shows `⏰ 4:30 PM` until it fires; **Cancel reminder** removes it. macOS keeps reminders across app
+  restarts.
+
+If the skill already commented on a ticket, `/oncall-critical ENG-X` gives a status rundown and waits.
+It never comments twice.
+
+A **notification** arrives for each new Critical ticket, with **Start Claude session** and **Open in
+Linear** buttons. The first run only records the tickets already there, so they don't all fire at once.
+Tickets the skill already handled (`processed.tsv`) are skipped. To send a test notification, hold ⌥
+while the menu is open; Refresh changes to **Send test notification**.
+
+The app refreshes every 2 minutes, when the menu opens, after the Mac wakes, and when the network
+comes back.
+
+## Build and install
+
+You need macOS 14 or later and the Swift command-line tools (`xcode-select --install`); full Xcode isn't
+needed. You also need Ghostty 1.4+ (for AppleScript support), the `claude` CLI, and the
+`/oncall-critical` skill in `~/.claude/skills/oncall-critical/`. The skill is not in this repo.
 
 ```zsh
-brew install --cask swiftbar          # remove: brew uninstall --cask swiftbar
-defaults write com.ameba.SwiftBar PluginDirectory -string "$HOME/drivetrain/oncall-critical/swiftbar"
-open -a SwiftBar
+cd app && ./build.zsh --install    # builds, ad-hoc signs, copies to ~/Applications, relaunches
 ```
 
-The `swiftbar/` folder must contain only plugins. To change the time window, edit `DAYS` in the plugin.
+Then, from the menu:
 
-## Turn off
+- **Log in with API key…:** Linear → Settings → Security & access → API keys. The key is stored in your
+  Keychain.
+- **Log in with Linear (OAuth)…:** a Linear admin first registers an OAuth app with the callback URL
+  `http://localhost:53682/callback`. It uses PKCE, so there is no client secret.
+- **Launch at login**, if you want it.
 
-```zsh
-launchctl bootout gui/$(id -u)/ai.drivetrain.oncall-critical
-rm ~/Library/LaunchAgents/ai.drivetrain.oncall-critical.plist
-```
+macOS asks once each for **notifications** and for **controlling Ghostty**. Allow both. Each rebuild is a
+newly signed app, so Keychain may ask once more. Choose **Always Allow**.
 
-## Local files (gitignored)
+## Code
 
-| File | Written by | Holds |
-|---|---|---|
-| `asked.tsv` | `poll.zsh` | Start/Skip answers: `ID  start\|skip  UTC` |
-| `processed.tsv` | the `/oncall-critical` skill | tickets it already handled. The poller never asks about these again |
-| `log.md` | the `/oncall-critical` skill | the full triage and comment for each ticket |
-| `poll.log` | `poll.zsh` | one line per run, the last 500 kept |
-| `launchd.out` | launchd | stray output |
+| File | What |
+|---|---|
+| `app/Sources/App.swift` | Menu-bar item, native menu, login dialogs, notification buttons |
+| `app/Sources/Model.swift` | Ticket grouping and filters, polling, notifications, start/resume |
+| `app/Sources/Linear.swift` | Linear GraphQL query, OAuth (PKCE + local redirect), Keychain |
+| `app/Sources/Launcher.swift` | Ghostty AppleScript (new tab, focus) and running-session detection |
+| `app/build.zsh` | SwiftPM build → `.app` bundle → ad-hoc sign → install |
+
+The earlier launchd poller (`poll.zsh`) and SwiftBar plugin are in git history (`265f693`).
