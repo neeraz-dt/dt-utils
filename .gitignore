@@ -1,0 +1,8 @@
+# local state and logs
+poll.log
+launchd.out
+asked.tsv
+processed.tsv
+log.md
+.poll.lock/
+.DS_Store
