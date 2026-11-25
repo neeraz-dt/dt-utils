@@ -144,30 +144,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let when = store.updated.map { " · updated \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? ""
             menu.addItem(info(who + when, size: 11))
         }
-        menu.addItem(Item("Refresh", key: "r", symbol: "arrow.clockwise") { [weak self] in Task { await self?.store.refresh() } })
+        // Everything but the tickets lives under Settings; ⌘R and ⌘Q still work while the menu is open.
+        let settings = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        let sm = NSMenu()
+        sm.addItem(Item("Refresh", key: "r", symbol: "arrow.clockwise") { [weak self] in Task { await self?.store.refresh() } })
         let test = Item("Send test notification", key: "r", symbol: "bell") { [weak self] in self?.store.testNotification() }
         test.keyEquivalentModifierMask = [.command, .option]
         test.isAlternate = true   // shows in place of Refresh while ⌥ is held
-        menu.addItem(test)
-        let settings = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
-        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        settings.submenu = NSMenu()
+        sm.addItem(test)
+        sm.addItem(.separator())
         let login = Item("Launch at login") { [weak self] in self?.store.launchAtLogin.toggle() }
         login.state = store.launchAtLogin ? .on : .off
-        settings.submenu?.addItem(login)
+        sm.addItem(login)
         if store.apiKey != nil {
-            settings.submenu?.addItem(.separator())
-            settings.submenu?.addItem(Item("Log out of Linear", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in self?.store.logout() })
+            sm.addItem(Item("Log out of Linear", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in self?.store.logout() })
         }
-        menu.addItem(settings)
-        menu.addItem(Item("About On-call Critical", symbol: "info.circle") {
+        sm.addItem(.separator())
+        sm.addItem(Item("About On-call Critical", symbol: "info.circle") {
             NSApp.activate(ignoringOtherApps: true)
             NSApp.orderFrontStandardAboutPanel(options: [
                 .credits: NSAttributedString(string: "Your Critical Linear tickets, one click from a Claude session.",
                                              attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])])
         })
-        menu.addItem(.separator())
-        menu.addItem(Item("Quit On-call Critical", key: "q") { NSApp.terminate(nil) })
+        sm.addItem(Item("Quit On-call Critical", key: "q", symbol: "power") { NSApp.terminate(nil) })
+        settings.submenu = sm
+        menu.addItem(settings)
     }
 
     private func row(_ t: Ticket) -> NSMenuItem {

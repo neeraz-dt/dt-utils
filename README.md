@@ -31,6 +31,8 @@ command after pulling changes.
 3. The first time you start a session, allow On-call Critical to **control Ghostty**.
 4. Optional: **Settings → Launch at login**.
 
+**Settings** also holds Refresh, Log out, About and Quit.
+
 After a rebuild, Keychain may ask once more for the key. Choose **Always Allow**.
 
 ## Reading the menu bar
@@ -85,10 +87,10 @@ A notification arrives for each new ticket, with three buttons: **Start Claude s
 - On the first run, the tickets already there are only recorded, so they don't all fire at once.
 - Tickets the skill already handled (listed in `~/drivetrain/oncall-critical/processed.tsv`) don't notify.
 - Reminders use the same notification. macOS keeps them if the app quits.
-- To check notifications work, hold ⌥ with the menu open: **Refresh** becomes **Send test notification**.
+- To check notifications work, open **Settings** and hold ⌥: **Refresh** becomes **Send test notification**.
 
 The list refreshes every 2 minutes, when you open the menu, after the Mac wakes and when the network comes
-back. **Refresh** (⌘R) does it now.
+back. **Settings → Refresh** (⌘R with the menu open) does it now.
 
 ## When something's wrong
 
