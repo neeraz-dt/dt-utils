@@ -1,10 +1,6 @@
-# local state and logs
-poll.log
-launchd.out
-asked.tsv
+# written by the /oncall-critical skill
 processed.tsv
 log.md
-.poll.lock/
 .DS_Store
 app/.build/
 app/build/

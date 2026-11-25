@@ -1,13 +1,14 @@
 import Foundation
 
-// Ghostty only in v1. New tab in the window with the most tabs (new window if none);
-// the command is typed into the user's normal shell so PATH and aliases apply.
+// New tab in the Ghostty window with the most tabs (new window if none); the command is
+// typed into the user's normal shell so PATH and aliases apply.
 enum Ghostty {
     static let cwd = NSHomeDirectory() + "/drivetrain/tesseract"
+    static let notAllowed = -1743   // errAEEventNotPermitted: Automation permission denied
 
-    /// Returns the new terminal's id so ▶️ can jump back to it later.
+    /// Returns the new terminal's id so "Go to Claude session" can focus it later.
     static func open(_ cmd: String) throws -> String {
-        try run("""
+        let id = try run("""
         tell application "Ghostty"
           set cfg to new surface configuration
           set initial working directory of cfg to \(q(cwd))
@@ -33,16 +34,18 @@ enum Ghostty {
           return id of t
         end tell
         """)
+        guard !id.isEmpty else { throw Err("Ghostty didn't return the new tab's id") }
+        return id
     }
 
-    /// False if that terminal is gone.
-    static func focus(_ terminalID: String) -> Bool {
-        (try? run("""
+    /// Throws if the terminal is gone or AppleScript fails (check `Err.code` for `notAllowed`).
+    static func focus(_ terminalID: String) throws {
+        _ = try run("""
         tell application "Ghostty"
           focus terminal id \(q(terminalID))
           activate
         end tell
-        """)) != nil
+        """)
     }
 
     private static func q(_ s: String) -> String {
@@ -50,14 +53,18 @@ enum Ghostty {
     }
 
     private static func run(_ src: String) throws -> String {
+        guard let script = NSAppleScript(source: src) else { throw Err("Couldn't build the Ghostty AppleScript") }
         var err: NSDictionary?
-        let out = NSAppleScript(source: src)?.executeAndReturnError(&err)
-        if let err { throw Err(err[NSAppleScript.errorMessage] as? String ?? "AppleScript failed") }
-        return out?.stringValue ?? ""
+        let out = script.executeAndReturnError(&err)
+        if let err {
+            throw Err(err[NSAppleScript.errorMessage] as? String ?? "AppleScript failed",
+                      code: err[NSAppleScript.errorNumber] as? Int ?? 0)
+        }
+        return out.stringValue ?? ""
     }
 }
 
-// A ticket's session is running if a `claude` process was started with `-n ENG-X` or `--resume ENG-X`.
+// Running = a `claude` process with -n/--name or -r/--resume ENG-X in its arguments.
 enum Sessions {
     static func running(_ ids: [String]) -> Set<String> {
         let p = Process()

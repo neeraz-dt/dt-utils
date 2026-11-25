@@ -20,10 +20,12 @@ struct Ticket: Identifiable, Decodable {
         if state.name.range(of: "Verification|Handover|Handed Over", options: .regularExpression) != nil { return .waiting }
         return state.type == "started" ? .progress : .new
     }
-    var hidden: Bool {   // states Linear doesn't count as closed but on-call doesn't care about
+    // Open states on-call ignores. `canceled` is a backstop; the open query already drops it.
+    var hidden: Bool {
         state.type == "canceled" || state.name.range(of: "Duplicate|Parked|Backlog|Future", options: .regularExpression) != nil
     }
-    var bot: Bool { labels.nodes.contains { $0.name == "tess-oncall-bot" } }
+    // The /oncall-critical skill adds this label to every ticket it looks at, commented or not.
+    var botLooked: Bool { labels.nodes.contains { $0.name == "tess-oncall-bot" } }
 
     // "T680 – Board ARR …" → tenant "T680", short "Board ARR …"
     private static let prefix = try! NSRegularExpression(pattern: #"^\s*T?\s*:?\s*([0-9]{3,4})\b\s*[-–:]?\s*"#)
@@ -34,9 +36,12 @@ struct Ticket: Identifiable, Decodable {
     var short: String { prefixMatch.flatMap { Range($0.range, in: title) }.map { String(title[$0.upperBound...]) } ?? title }
 
     private static let iso: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
-    var created: Date { Self.iso.date(from: createdAt) ?? .distantPast }
-    var completed: Date? { completedAt.flatMap { Self.iso.date(from: $0) } }
+    private static let isoPlain = ISO8601DateFormatter()
+    private static func date(_ s: String) -> Date? { iso.date(from: s) ?? isoPlain.date(from: s) }
+    var created: Date { Self.date(createdAt) ?? Date() }   // unparseable → treat as new rather than drop it
+    var completed: Date? { completedAt.flatMap(Self.date) }
     var age: String { let d = Int(Date().timeIntervalSince(created) / 86400); return d < 1 ? "today" : "\(d)d" }
+    var details: String { "\(id) · \(state.name) · created \(age)\(botLooked ? " · bot looked at it" : "")" }
 }
 
 @MainActor
@@ -45,35 +50,44 @@ final class Store: ObservableObject {
 
     @Published var tickets: [Ticket] = []
     @Published var viewer = ""
-    @Published var error: String?
+    // Two kinds of error: the poll's own (replaced by each poll), and ones from something you
+    // clicked (kept until dismissed or the next action succeeds) — so a poll can't wipe the latter.
+    @Published var fetchError: String?
+    @Published var actionError: String?
     @Published var updated: Date?
     @Published var running: Set<String> = []
     @Published var offline = false
     @Published var reminders: [String: Date] = [:]   // ticket → when its reminder fires
     @Published var notificationsOff = false
-    private let net = NWPathMonitor()
-    @Published var creds = Keychain.load()
+    @Published var creds: Creds?
     @Published var clientID = UserDefaults.standard.string(forKey: "clientID") ?? "" {
         didSet { UserDefaults.standard.set(clientID, forKey: "clientID") }
     }
 
-    // Tickets already notified (first poll only records, so existing tickets don't all fire).
+    // New tickets already seen. The first run only records them, so existing ones don't all fire.
     private var seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
     private var baselined = UserDefaults.standard.bool(forKey: "baselined")
     // Ticket → Ghostty terminal id of the session we started ("" if unknown).
     @Published var started = UserDefaults.standard.dictionary(forKey: "started") as? [String: String] ?? [:]
+    private let net = NWPathMonitor()
     private var timer: Timer?
     private var refreshing = false
 
+    init() {
+        let (c, e) = Keychain.load()
+        creds = c
+        fetchError = e
+    }
+
     func begin() {
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in Task { @MainActor in await Store.shared.refresh() } }
-        // Network back → refresh; offline → gray icon instead of an error.
+        // Network back → refresh. Offline → Wi-Fi-slash icon and no fetch error.
         net.pathUpdateHandler = { path in
             Task { @MainActor in
                 let s = Store.shared, off = path.status != .satisfied
                 let back = s.offline && !off
                 s.offline = off
-                if off { s.error = nil }
+                if off { s.fetchError = nil }
                 if back { await s.refresh() }
             }
         }
@@ -86,17 +100,33 @@ final class Store: ObservableObject {
         Task { await refresh() }
     }
 
+    // MARK: notifications and reminders
+
+    /// Posts; on failure shows the error and calls `onFail` (e.g. so a ticket is announced again next poll).
+    static func post(_ r: UNNotificationRequest, onFail: (@MainActor () -> Void)? = nil, onSuccess: (@MainActor () -> Void)? = nil) {
+        let rid = r.identifier
+        UNUserNotificationCenter.current().add(r) { err in
+            if let err { NSLog("oncall-critical: notification \(rid) failed: \(err)") }
+            let msg = err?.localizedDescription
+            Task { @MainActor in
+                if let msg { Store.shared.actionError = "Notification failed: \(msg)"; onFail?() } else { onSuccess?() }
+            }
+        }
+    }
+
     // Reminders are ordinary scheduled notifications ("remind-ENG-X"); macOS keeps them across restarts.
+    // The fire time rides in userInfo: an interval trigger's nextTriggerDate() is "now + interval", so it drifts.
     func remind(id: String, title: String, url: String, in seconds: TimeInterval) {
+        let at = Date().addingTimeInterval(max(1, seconds))
         let c = UNMutableNotificationContent()
         c.title = "Reminder: \(id)"
         c.body = title
         c.sound = .default
         c.categoryIdentifier = "TICKET"
-        c.userInfo = ["id": id, "url": url, "title": title]
+        c.userInfo = ["id": id, "url": url, "title": title, "at": at.timeIntervalSince1970]
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, seconds), repeats: false)
-        Self.post(UNNotificationRequest(identifier: "remind-\(id)", content: c, trigger: trigger))
-        reminders[id] = Date().addingTimeInterval(seconds)
+        Self.post(UNNotificationRequest(identifier: "remind-\(id)", content: c, trigger: trigger),
+                  onSuccess: { Store.shared.reminders[id] = at })
     }
 
     func cancelReminder(_ id: String) {
@@ -107,36 +137,28 @@ final class Store: ObservableObject {
     func loadReminders() {
         UNUserNotificationCenter.current().getPendingNotificationRequests { reqs in
             let r = Dictionary(reqs.compactMap { q -> (String, Date)? in
-                guard q.identifier.hasPrefix("remind-"),
-                      let d = (q.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate() else { return nil }
-                return (String(q.identifier.dropFirst(7)), d)
+                guard q.identifier.hasPrefix("remind-"), let at = q.content.userInfo["at"] as? Double else { return nil }
+                return (String(q.identifier.dropFirst(7)), Date(timeIntervalSince1970: at))
             }, uniquingKeysWith: { a, _ in a })
-            Task { @MainActor in Store.shared.reminders = r }
+            Task { @MainActor in if Store.shared.reminders != r { Store.shared.reminders = r } }
         }
     }
 
-    /// Seconds until the next 9:00 local time.
-    static var untilTomorrowMorning: TimeInterval {
+    /// Seconds until 9:00 tomorrow, worked out when clicked.
+    static func untilTomorrowMorning() -> TimeInterval {
         let cal = Calendar.current
-        let next = cal.nextDate(after: Date(), matching: DateComponents(hour: 9, minute: 0), matchingPolicy: .nextTime) ?? Date().addingTimeInterval(86400)
-        return next.timeIntervalSinceNow
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: Date()))!
+        return cal.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow)!.timeIntervalSinceNow
     }
 
-    static func post(_ r: UNNotificationRequest) {
-        UNUserNotificationCenter.current().add(r) { err in
-            NSLog("oncall-critical: add \(r.identifier) error=\(String(describing: err))")
-            if let err { Task { @MainActor in Store.shared.error = "Notification failed: \(err.localizedDescription)" } }
-        }
-    }
-
+    // Off = permission denied, or allowed with alert style None (no banner either way).
     func checkNotifications() {
         UNUserNotificationCenter.current().getNotificationSettings { s in
-            NSLog("oncall-critical: notification status=\(s.authorizationStatus.rawValue) alert=\(s.alertSetting.rawValue)")
-            let off = s.authorizationStatus == .denied
+            let off = s.authorizationStatus == .denied || s.alertStyle == .none
             Task { @MainActor in
-                let s = Store.shared
-                if s.notificationsOff != off { s.notificationsOff = off }
-                if !off, s.error?.hasPrefix("Notification") == true { s.error = nil }
+                let st = Store.shared
+                if st.notificationsOff != off { st.notificationsOff = off }
+                if !off, st.actionError?.hasPrefix("Notification") == true { st.actionError = nil }
             }
         }
     }
@@ -150,39 +172,60 @@ final class Store: ObservableObject {
         checkNotifications()
     }
 
+    // MARK: polling
+
     func group(_ g: Ticket.Group) -> [Ticket] { tickets.filter { $0.group == g } }
 
-    func refresh() async {
+    func refresh(retried: Bool = false) async {
         guard var cr = creds, !refreshing else { return }   // menu open + timer can overlap
         refreshing = true
         defer { refreshing = false }
         do {
             if cr.kind == "oauth", let exp = cr.expiry, exp < Date().addingTimeInterval(120) {
-                cr = try await LinearAuth.refresh(cr, clientID: clientID); setCreds(cr)
+                let fresh = try await LinearAuth.refresh(cr, clientID: clientID)
+                guard creds?.token == cr.token else { return }   // logged out or changed meanwhile
+                cr = fresh; setCreds(cr)
             }
             let (v, all) = try await LinearAPI.fetch(cr)
+            guard creds?.token == cr.token else { return }
             viewer = v
             tickets = all.filter { t in
                 guard !t.hidden else { return false }
                 if let c = t.completed { return Date().timeIntervalSince(c) <= 7 * 86400 }
                 return Date().timeIntervalSince(t.created) <= Double(LinearAPI.days) * 86400
             }.sorted { ($0.group.rawValue, $1.created) < ($1.group.rawValue, $0.created) }
-            running = Sessions.running(tickets.map(\.id))
+            let now = Sessions.running(tickets.map(\.id))
+            if now != running { running = now }
             loadReminders()   // drops ones that already fired
-            error = nil
+            fetchError = nil
             updated = Date()
             notifyNew()
         } catch is Unauthorized {
-            if cr.kind == "oauth", cr.refresh != nil, let fresh = try? await LinearAuth.refresh(cr, clientID: clientID) {
-                setCreds(fresh); refreshing = false; await refresh()
-            } else {
-                setCreds(nil); error = "Linear login expired. Log in again."
+            guard creds?.token == cr.token else { return }
+            guard cr.kind == "oauth", cr.refresh != nil, !retried else { return expired() }
+            do {
+                let fresh = try await LinearAuth.refresh(cr, clientID: clientID)
+                guard creds?.token == cr.token else { return }
+                setCreds(fresh)
+                refreshing = false
+                await refresh(retried: true)   // once; a second 401 logs out
+            } catch is Unauthorized {
+                expired()
+            } catch {
+                fetchError = "Couldn't refresh the Linear login: \(error.localizedDescription). Will retry."
             }
         } catch {
-            if !offline { self.error = error.localizedDescription }
+            if !offline { fetchError = error.localizedDescription }
         }
     }
 
+    private func expired() {
+        setCreds(nil)
+        tickets = []
+        fetchError = "Linear login expired. Log in again."
+    }
+
+    // Only tickets still in New are announced; one assigned to you already In Progress isn't.
     private func notifyNew() {
         let handled = Self.processedBySkill()
         for t in group(.new) where !seen.contains(t.id) {
@@ -194,60 +237,92 @@ final class Store: ObservableObject {
             c.sound = .default
             c.categoryIdentifier = "TICKET"
             c.userInfo = ["id": t.id, "url": t.url, "title": t.title]
-            Self.post(UNNotificationRequest(identifier: t.id, content: c, trigger: nil))
+            let id = t.id
+            Self.post(UNNotificationRequest(identifier: id, content: c, trigger: nil), onFail: {
+                Store.shared.seen.remove(id)   // announce again next poll
+                Store.shared.saveSeen()
+            })
         }
         baselined = true
-        UserDefaults.standard.set(Array(seen), forKey: "seen")
         UserDefaults.standard.set(true, forKey: "baselined")
+        saveSeen()
     }
 
-    // Tickets the /oncall-critical skill already handled; no need to ping about those.
+    private func saveSeen() { UserDefaults.standard.set(Array(seen), forKey: "seen") }
+
+    // Tickets the /oncall-critical skill already handled (it writes this file); no need to ping about those.
     private static func processedBySkill() -> Set<String> {
         let path = NSHomeDirectory() + "/drivetrain/oncall-critical/processed.tsv"
         let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
         return Set(text.split(separator: "\n").compactMap { $0.split(separator: "\t").first.map(String.init) })
     }
 
-    // ▶️: focus the running session's tab, else resume a session we started, else start one.
+    // MARK: actions
+
+    // Go to the running session's tab, else resume one we started, else start one.
+    // Running in a tab we didn't open → error: we can't find that tab.
     func startOrResume(_ id: String) {
         guard id.range(of: #"^[A-Z]+-[0-9]+$"#, options: .regularExpression) != nil else { return }
         running = Sessions.running(tickets.map(\.id))
         if running.contains(id) {
-            if let tid = started[id], !tid.isEmpty, Ghostty.focus(tid) { return }
-            error = "\(id) already has a Claude session running in another terminal."
+            guard let tid = started[id], !tid.isEmpty else {
+                actionError = "\(id) has a Claude session running in a terminal this app didn't open."
+                return
+            }
+            do { try Ghostty.focus(tid); actionError = nil }
+            catch { actionError = Self.ghosttyMessage(error, doing: "find the session's tab") }
             return
         }
         let cmd = started[id] != nil ? "claude --resume \(id)" : "claude -n \(id) '/oncall-critical \(id)'"
         do {
             started[id] = try Ghostty.open(cmd)
             UserDefaults.standard.set(started, forKey: "started")
-            error = nil
+            actionError = nil
         } catch {
-            self.error = "Ghostty: \(error.localizedDescription)"
+            actionError = Self.ghosttyMessage(error, doing: "open a tab")
         }
+    }
+
+    private static func ghosttyMessage(_ e: Error, doing: String) -> String {
+        if (e as? Err)?.code == Ghostty.notAllowed {
+            return "Allow On-call Critical to control Ghostty: System Settings → Privacy & Security → Automation."
+        }
+        NSLog("oncall-critical: Ghostty \(doing) failed: \(e)")
+        return "Ghostty couldn't \(doing): \(e.localizedDescription)"
     }
 
     func open(_ t: Ticket) { if let u = URL(string: t.url) { NSWorkspace.shared.open(u) } }
 
     func login() async {
-        do { setCreds(try await LinearAuth.login(clientID: clientID.trimmingCharacters(in: .whitespaces))); error = nil; await refresh() }
-        catch { self.error = error.localizedDescription }
+        do { setCreds(try await LinearAuth.login(clientID: clientID.trimmingCharacters(in: .whitespaces))); fetchError = nil; await refresh() }
+        catch { actionError = error.localizedDescription }
     }
 
     func useKey(_ key: String) async {
         setCreds(Creds(kind: "apikey", token: key.trimmingCharacters(in: .whitespaces)))
+        fetchError = nil
         await refresh()
     }
 
-    func logout() { setCreds(nil); tickets = []; viewer = "" }
+    func logout() { setCreds(nil); tickets = []; viewer = ""; fetchError = nil }
 
-    private func setCreds(_ c: Creds?) { creds = c; Keychain.save(c) }
+    private func setCreds(_ c: Creds?) {
+        creds = c
+        if let e = Keychain.save(c) { NSLog("oncall-critical: \(e)"); actionError = e }
+    }
 
     var launchAtLogin: Bool {
         get { SMAppService.mainApp.status == .enabled }
         set {
-            do { newValue ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
-            catch { self.error = "Launch at login: \(error.localizedDescription)" }
+            do {
+                newValue ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister()
+                if SMAppService.mainApp.status == .requiresApproval {
+                    actionError = "Approve On-call Critical in System Settings → General → Login Items."
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } catch {
+                actionError = "Launch at login: \(error.localizedDescription)"
+            }
             objectWillChange.send()
         }
     }

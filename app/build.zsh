@@ -52,7 +52,7 @@ print "built $APP ($VERSION, build $BUILD)"
 if [[ $1 == --install ]]; then
   pkill -x OncallCritical || true
   mkdir -p ~/Applications
-  rm -rf ~/Applications/OncallCritical.app "$HOME/Applications/$NAME.app"   # old name too
+  rm -rf "$HOME/Applications/$NAME.app"
   cp -R "$APP" ~/Applications/
   touch "$HOME/Applications/$NAME.app"   # nudge Finder/Dock to pick up the icon
   open "$HOME/Applications/$NAME.app"
