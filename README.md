@@ -46,8 +46,8 @@ when a queued PR is paused.
 
 **Merged today ▸** lists what was merged while queued, with the time.
 
-At the bottom: who `gh` acts as and when it last checked, **Refresh** (⌘R), **Settings**, **About**,
-**Quit** (⌘Q).
+At the bottom: who `gh` acts as and when it last checked, then **Settings ▸**, which also holds **Refresh** (⌘R),
+**About** and **Quit** (⌘Q).
 
 ## How it merges
 

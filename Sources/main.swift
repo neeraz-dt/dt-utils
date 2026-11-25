@@ -551,13 +551,14 @@ final class MenuController: NSObject, NSMenuDelegate {
             : RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "not yet"
         menu.addItem(greyLine("\(q.login ?? "gh") · checked \(ago)\(q.running ? "" : " · paused")"))
 
-        let refresh = action("Refresh", #selector(checkNow)); refresh.keyEquivalent = "r"
-        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        menu.addItem(refresh)
-
+        // Everything else lives under Settings, so the main menu is just PRs.
         let settings = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         let sub = NSMenu(); sub.delegate = self
+        let refresh = action("Refresh", #selector(checkNow)); refresh.keyEquivalent = "r"
+        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        sub.addItem(refresh)
+        sub.addItem(.separator())
         let run = action("Running", #selector(toggle)); run.state = q.running ? .on : .off
         run.toolTip = "Off: keep checking and showing status, but don't update or merge anything."
         sub.addItem(run)
@@ -576,15 +577,14 @@ final class MenuController: NSObject, NSMenuDelegate {
         let repoItem = action("Repo: \(q.repo)", #selector(setRepo))
         repoItem.toolTip = "To change: copy owner/repo or any URL in the repo, then click."
         sub.addItem(repoItem)
-        settings.submenu = sub
-        menu.addItem(settings)
-
+        sub.addItem(.separator())
         let about = action("About PR Queue", #selector(showAbout))
         about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
-        menu.addItem(about)
-        menu.addItem(.separator())
+        sub.addItem(about)
         let quit = action("Quit PR Queue", #selector(quit)); quit.keyEquivalent = "q"
-        menu.addItem(quit)
+        sub.addItem(quit)
+        settings.submenu = sub
+        menu.addItem(settings)
     }
 
     // Drops the "ENG-123(fix): " prefix. max: cut plain menu items, which would otherwise widen the menu;
