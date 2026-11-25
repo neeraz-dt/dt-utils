@@ -9,13 +9,14 @@ one PR per branch at a time. Uses the `gh` CLI and your existing `gh` login.
 - Any order (default): merges whichever approved PR is ready. "Keep order": merges in list order.
 - Checks every 60s while anything is queued, and whenever you open the menu.
 
-## Build and run
+## Build and install
 
 ```sh
-swift build -c release
-cp .build/release/PRQueue ~/.local/bin/prqueue
-~/.local/bin/prqueue &
+scripts/make-app.sh                       # builds PR Queue.app, installs to ~/Applications
+open ~/Applications/"PR Queue.app"
 ```
+
+Allow notifications for PR Queue when macOS asks. Add the app to Login Items to start it at login.
 
 Self-test: `swift build && .build/debug/PRQueue --selftest`
 

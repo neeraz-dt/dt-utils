@@ -1,4 +1,5 @@
 import AppKit
+import UserNotifications
 
 extension NSFont {
     var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
@@ -55,13 +56,28 @@ func gh(_ args: [String]) async throws -> Data {
     }.value
 }
 
+// Inside PRQueue.app: real notifications under the app's own name. Run bare (swift run): osascript.
 func notify(_ text: String) {
+    if Bundle.main.bundleIdentifier != nil {
+        let c = UNMutableNotificationContent()
+        c.title = "PR Queue"; c.body = text
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+        return
+    }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     // Text goes in as an argument, not spliced into the script: a ' or " in a PR title broke the script.
     p.arguments = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"PR Queue\"",
                    "-e", "end run", "--", text]
     try? p.run()
+}
+
+// Show banners even though the app counts as "in front" while its menu is open.
+final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
+    }
 }
 
 // MARK: - Decision (pure, self-tested)
@@ -688,6 +704,11 @@ if CommandLine.arguments.contains("--selftest") {
 } else {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
+    let notes = NotificationDelegate()
+    if Bundle.main.bundleIdentifier != nil {
+        UNUserNotificationCenter.current().delegate = notes
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
     let controller = MainActor.assumeIsolated { MenuController() }
-    withExtendedLifetime(controller) { app.run() }
+    withExtendedLifetime((controller, notes)) { app.run() }
 }
