@@ -55,7 +55,7 @@ needed. You also need Ghostty 1.4+ (for AppleScript support), the `claude` CLI, 
 `/oncall-critical` skill in `~/.claude/skills/oncall-critical/`. The skill is not in this repo.
 
 ```zsh
-cd app && ./build.zsh --install    # builds, ad-hoc signs, copies to ~/Applications, relaunches
+cd app && ./build.zsh --install    # builds, ad-hoc signs, installs ~/Applications/On-call Critical.app, relaunches
 ```
 
 Then, from the menu:
@@ -77,6 +77,7 @@ newly signed app, so Keychain may ask once more. Choose **Always Allow**.
 | `app/Sources/Model.swift` | Ticket grouping and filters, polling, notifications, start/resume |
 | `app/Sources/Linear.swift` | Linear GraphQL query, OAuth (PKCE + local redirect), Keychain |
 | `app/Sources/Launcher.swift` | Ghostty AppleScript (new tab, focus) and running-session detection |
-| `app/build.zsh` | SwiftPM build → `.app` bundle → ad-hoc sign → install |
+| `app/build.zsh` | SwiftPM build → `.app` bundle (icon, version = git commit count) → ad-hoc sign → install |
+| `app/Icon/make-icon.swift` | Draws `icon-1024.png` (beacon on red). Rerun after changing the design: `swift make-icon.swift icon-1024.png` |
 
 The earlier launchd poller (`poll.zsh`) and SwiftBar plugin are in git history (`265f693`).

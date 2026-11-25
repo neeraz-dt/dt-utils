@@ -85,12 +85,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(Item("Log in with API key…") { [weak self] in self?.askAPIKey() })
             menu.addItem(Item("Log in with Linear (OAuth)…") { [weak self] in self?.askOAuth() })
         } else {
-            menu.addItem(info(summary, size: 11))
-            if store.tickets.isEmpty, store.updated != nil {
-                menu.addItem(info("No Critical tickets assigned to you"))
+            if store.updated == nil, store.error == nil {
+                menu.addItem(info("Loading Critical tickets…"))
+            } else if store.tickets.isEmpty {
+                let clear = info("All clear · no Critical tickets for you")
+                clear.image = NSImage(systemSymbolName: "checkmark.seal.fill", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(paletteColors: [.systemGreen]))
+                menu.addItem(clear)
+            } else {
+                menu.addItem(info(summary, size: 11))
             }
-            for g in [Ticket.Group.new, .progress, .waiting] where !store.group(g).isEmpty {
+            for (g, title) in [(Ticket.Group.new, "New"), (.progress, "In progress"), (.waiting, "Waiting on verification")]
+            where !store.group(g).isEmpty {
                 menu.addItem(.separator())
+                menu.addItem(.sectionHeader(title: title))
                 store.group(g).forEach { menu.addItem(row($0)) }
             }
             let done = store.group(.done)
@@ -130,11 +138,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         test.keyEquivalentModifierMask = [.command, .option]
         test.isAlternate = true   // shows in place of Refresh while ⌥ is held
         menu.addItem(test)
+        let settings = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        settings.submenu = NSMenu()
         let login = Item("Launch at login") { [weak self] in self?.store.launchAtLogin.toggle() }
         login.state = store.launchAtLogin ? .on : .off
-        menu.addItem(login)
-        if store.creds != nil { menu.addItem(Item("Log out of Linear") { [weak self] in self?.store.logout() }) }
-        menu.addItem(Item("Quit", key: "q") { NSApp.terminate(nil) })
+        settings.submenu?.addItem(login)
+        if store.creds != nil {
+            settings.submenu?.addItem(.separator())
+            settings.submenu?.addItem(Item("Log out of Linear", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in self?.store.logout() })
+        }
+        menu.addItem(settings)
+        menu.addItem(Item("About On-call Critical", symbol: "info.circle") {
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.orderFrontStandardAboutPanel(options: [
+                .credits: NSAttributedString(string: "Your Critical Linear tickets, one click from a Claude session.",
+                                             attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])])
+        })
+        menu.addItem(.separator())
+        menu.addItem(Item("Quit On-call Critical", key: "q") { NSApp.terminate(nil) })
     }
 
     private func row(_ t: Ticket) -> NSMenuItem {
