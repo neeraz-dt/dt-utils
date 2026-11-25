@@ -1,5 +1,6 @@
 import AppKit
 import UserNotifications
+import ServiceManagement
 
 extension NSFont {
     var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
@@ -11,6 +12,7 @@ struct PRInfo: Decodable {
     struct Check: Decodable {
         let status: String?; let conclusion: String?; let state: String?
         var name: String? = nil, context: String? = nil   // check runs have a name, commit statuses a context
+        var startedAt: String? = nil, completedAt: String? = nil
     }
     let number: Int
     let title: String
@@ -21,6 +23,8 @@ struct PRInfo: Decodable {
     let mergeStateStatus: String   // BEHIND, CLEAN, BLOCKED, DIRTY, UNSTABLE, HAS_HOOKS, UNKNOWN, DRAFT
     let statusCheckRollup: [Check]
     let reviewDecision: String?    // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or empty when no review is required
+    struct Review: Decodable { struct Who: Decodable { let login: String }; let author: Who?; let state: String }
+    var latestReviews: [Review]? = nil
 
     // fail beats pending beats pass.
     func ci(required: Set<String> = []) -> String { ciOf(statusCheckRollup, required: required) }
@@ -30,6 +34,12 @@ struct PRInfo: Decodable {
             ($0.status != nil && $0.status != "COMPLETED") || $0.state == "PENDING" || $0.state == "EXPECTED"
         }
     }
+}
+
+final class ManagedFlag: @unchecked Sendable {
+    private let lock = NSLock(); private var v = false
+    func set() { lock.lock(); v = true; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return v }
 }
 
 @discardableResult
@@ -44,9 +54,18 @@ func gh(_ args: [String]) async throws -> Data {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out; p.standardError = err
         try p.run()
+        // Read stderr alongside stdout (a full stderr pipe would block gh), and kill gh after 120s:
+        // a hung gh would otherwise hold the check open and every later check would be skipped.
+        let errRead = Task.detached { err.fileHandleForReading.readDataToEndOfFile() }
+        let timedOut = ManagedFlag()
+        let killer = DispatchWorkItem { if p.isRunning { timedOut.set(); p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: killer)
         let data = out.fileHandleForReading.readDataToEndOfFile()
-        let errData = err.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+        let errData = await errRead.value
+        p.waitUntilExit(); killer.cancel()
+        if timedOut.value {
+            throw NSError(domain: "gh", code: -1, userInfo: [NSLocalizedDescriptionKey: "gh timed out after 120s: gh \(args.prefix(2).joined(separator: " "))"])
+        }
         guard p.terminationStatus == 0 else {
             throw NSError(domain: "gh", code: Int(p.terminationStatus), userInfo: [
                 NSLocalizedDescriptionKey: String(decoding: errData, as: UTF8.self)
@@ -120,11 +139,21 @@ func pick(_ c: [(action: Action, approved: Bool, ci: String)], keepOrder: Bool) 
 
 // CI over the required checks, by name. A required check missing from the list hasn't started yet: pending.
 // No known required checks: all checks count.
-func ciOf(_ checks: [PRInfo.Check], required: Set<String>) -> String {
+// A check can run several times on one PR (e.g. validate_title reruns on every title edit).
+// Like GitHub, only the latest run of each name counts; an old failure must not stick.
+func latestRuns(_ all: [PRInfo.Check]) -> [PRInfo.Check] {
+    let named = Dictionary(grouping: all.filter { ($0.name ?? $0.context) != nil }, by: { $0.name ?? $0.context! })
+        .compactMap { $0.value.max { ($0.startedAt ?? $0.completedAt ?? "") < ($1.startedAt ?? $1.completedAt ?? "") } }
+    return named + all.filter { ($0.name ?? $0.context) == nil }
+}
+
+let failedStates: Set<String> = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]
+
+func ciOf(_ all: [PRInfo.Check], required: Set<String>) -> String {
+    let checks = latestRuns(all)
     let cs = required.isEmpty ? checks
         : checks.filter { required.contains($0.name ?? $0.context ?? "") }
-    let failed: Set<String> = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]
-    if cs.contains(where: { failed.contains($0.conclusion ?? $0.state ?? "") }) { return "fail" }
+    if cs.contains(where: { failedStates.contains($0.conclusion ?? $0.state ?? "") }) { return "fail" }
     let seen = Set(cs.compactMap { $0.name ?? $0.context })
     if !required.isSubset(of: seen) { return "pending" }
     if cs.contains(where: { ($0.status != nil && $0.status != "COMPLETED") || $0.state == "PENDING" || $0.state == "EXPECTED" }) {
@@ -158,13 +187,38 @@ func repoOf(_ url: String) -> String? {
 struct Entry: Codable, Identifiable, Equatable {
     var id: String { url }
     let url: String
-    var base: String
+    var base: String      // target branch; refreshed every check
     var title: String
     var status = "queued"
     var paused = false
     var review: String?   // optional so queue.json from older builds still loads
     var ci: String?
     var stuckNotified: Bool?   // already told you it's approved, CI passed, and still blocked
+    var approvers: [String]?   // for the hover text
+    var failedChecks: [String]?
+    var ciSince: Date?         // earliest start among checks still running
+}
+
+struct Merged: Codable {
+    let url: String, title: String, base: String
+    let at: Date
+    let byApp: Bool            // false: someone merged it on GitHub while it was queued
+}
+
+// Reads a saved JSON list. An unreadable file is moved aside (never overwritten) and reported.
+func loadList<T: Decodable>(_ file: URL, _ what: String) -> [T] {
+    guard let d = try? Data(contentsOf: file) else { return [] }
+    if let v = try? JSONDecoder().decode([T].self, from: d) { return v }
+    let bad = file.deletingPathExtension().appendingPathExtension("bad-\(Int(Date().timeIntervalSince1970)).json")
+    try? FileManager.default.moveItem(at: file, to: bad)
+    notify("Couldn't read the saved \(what). Kept it as \(bad.lastPathComponent); starting empty.")
+    return []
+}
+
+// .atomic: write a temp file, then rename. A kill mid-write leaves the old file, never half of one.
+func saveList<T: Encodable>(_ list: [T], _ file: URL, _ what: String) {
+    do { try JSONEncoder().encode(list).write(to: file, options: .atomic) }
+    catch { notify("Couldn't save the \(what): \(error.localizedDescription)") }
 }
 
 // Order only matters among PRs into the same branch, so moves swap with those.
@@ -191,23 +245,63 @@ final class Queue {
     var keepOrder = UserDefaults.standard.bool(forKey: "keepOrder") {
         didSet { UserDefaults.standard.set(keepOrder, forKey: "keepOrder"); onChange() }
     }
-    private let file: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private static let dir: URL = {
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PRQueue")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("queue.json")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
     }()
+    private let file = Queue.dir.appendingPathComponent("queue.json")
+    private let mergedFile = Queue.dir.appendingPathComponent("merged.json")
 
-    init() {
-        if let d = try? Data(contentsOf: file) { entries = (try? JSONDecoder().decode([Entry].self, from: d)) ?? [] }
-        // Every 60s while anything is queued: approvals, pushes and fixes happen on GitHub and need catching.
-        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
-            Task { @MainActor in if !self.entries.isEmpty { await self.tick() } }
-        }
-        Task { await tick() }
+    // What was merged while queued, newest last. Kept 30 days.
+    var merged: [Merged] = [] { didSet { saveList(merged, mergedFile, "merge history"); onChange() } }
+
+    // Settings → Auto-add my approved PRs. Removing a PR by hand stops it being auto-added again.
+    var autoAdd = UserDefaults.standard.bool(forKey: "autoAdd") {
+        didSet { UserDefaults.standard.set(autoAdd, forKey: "autoAdd"); onChange() }
+    }
+    private var dismissed = Set(UserDefaults.standard.stringArray(forKey: "dismissed") ?? []) {
+        didSet { UserDefaults.standard.set(Array(dismissed), forKey: "dismissed") }
     }
 
-    private func save() { try? JSONEncoder().encode(entries).write(to: file) }
+    init() {
+        entries = loadList(file, "queue")
+        merged = loadList(mergedFile, "merge history").filter { Date().timeIntervalSince($0.at) < 30 * 86400 }
+        // Every 60s while anything is queued (approvals, pushes and fixes happen on GitHub and need catching),
+        // or while auto-add is on (it has to notice new approvals).
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick() } }
+        }
+        Task { await tick() }
+        Task {
+            if let d = try? await gh(["api", "user", "-q", ".login"]) {
+                login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines); onChange()
+            }
+        }
+    }
+
+    private func save() { saveList(entries, file, "queue") }
+
+    private func recordMerge(_ e: Entry, byApp: Bool) {
+        merged.append(Merged(url: e.url, title: e.title, base: e.base, at: Date(), byApp: byApp))
+        remove(e); notify("Merged \(e.title)")
+    }
+
+    // Removed from the menu by hand: don't auto-add it again.
+    func dismiss(_ e: Entry) { dismissed.insert(e.url); remove(e) }
+
+    private func autoAddMine() async {
+        struct P: Decodable { let url: String; let isDraft: Bool; let reviewDecision: String? }
+        guard let d = try? await gh(["pr", "list", "-R", repo, "--author", "@me", "--state", "open",
+                                     "--json", "url,isDraft,reviewDecision"]),
+              let prs = try? JSONDecoder().decode([P].self, from: d) else { return }
+        let queued = Set(entries.map(\.url))
+        for p in prs where p.reviewDecision == "APPROVED" && !p.isDraft && !queued.contains(p.url) && !dismissed.contains(p.url) {
+            await add(p.url, check: false)
+            if let e = entries.first(where: { $0.url == p.url }) { notify("Auto-added \(e.title)") }
+        }
+    }
 
     // For browsing: my open PRs everywhere, and every open PR in repos I have PRs in or queued.
     var mine: [PRRef] = []
@@ -224,9 +318,11 @@ final class Queue {
         struct U: Decodable { let url: String }
         guard let d = await list("url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"),
               var prs = try? JSONDecoder().decode([PRRef].self, from: d) else { return }
-        var required: [String: Set<String>] = [:]
-        for base in Set(prs.compactMap(\.baseRefName)) { required[base] = await requiredChecks(base) }
-        for k in prs.indices { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: required[prs[k].baseRefName ?? ""] ?? []) }
+        var required: [String: Set<String>?] = [:]
+        for base in Set(prs.compactMap(\.baseRefName)) { required[base] = await requiredChecks(repo, base) }
+        for k in prs.indices {
+            if case let req?? = required[prs[k].baseRefName ?? ""] { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: req) }
+        }
         all = prs
         if let m = await list("url", ["--author", "@me"]), let urls = try? JSONDecoder().decode([U].self, from: m) {
             let mineURLs = Set(urls.map(\.url))
@@ -235,15 +331,12 @@ final class Queue {
         onChange()
     }
 
-    func addAll(_ urls: [String]) async {
-        for u in urls { await add(u, check: false) }
-        await tick()
-    }
 
     func add(_ raw: String, check: Bool = true) async {
         let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty, !entries.contains(where: { $0.url == url }) else { return }
         guard repoOf(url)?.lowercased() == repo.lowercased() else { notify("Not a \(repo) PR: \(url)"); return }
+        dismissed.remove(url)   // added by hand: auto-add may track it again
         do {
             let i = try await view(url)
             entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)"))
@@ -262,7 +355,7 @@ final class Queue {
 
     private func view(_ url: String) async throws -> PRInfo {
         try JSONDecoder().decode(PRInfo.self, from: try await gh(["pr", "view", url, "--json",
-            "number,title,state,isDraft,baseRefName,headRefOid,mergeStateStatus,statusCheckRollup,reviewDecision"]))
+            "number,title,state,isDraft,baseRefName,headRefOid,mergeStateStatus,statusCheckRollup,reviewDecision,latestReviews"]))
     }
 
     // Required checks for a branch, from branch protection plus rulesets. Read from the branch, not the PR:
@@ -270,22 +363,25 @@ final class Queue {
     // Kept 10 minutes: branch settings rarely change, and each lookup is 2 API calls.
     private var requiredCache: [String: (names: Set<String>, at: Date)] = [:]
 
-    private func requiredChecks(_ base: String) async -> Set<String> {
-        if let c = requiredCache["\(repo)|\(base)"], Date().timeIntervalSince(c.at) < 600 { return c.names }
-        var names: Set<String> = []
-        if let d = try? await gh(["api", "repos/\(repo)/branches/\(base)",
-                                  "-q", ".protection.required_status_checks.contexts // [] | .[]"]) {
-            names.formUnion(String(decoding: d, as: UTF8.self).split(separator: "\n").map(String.init))
-        }
-        if let d = try? await gh(["api", "repos/\(repo)/rules/branches/\(base)", "-q",
-                                  ".[] | select(.type == \"required_status_checks\") | .parameters.required_status_checks[].context"]) {
-            names.formUnion(String(decoding: d, as: UTF8.self).split(separator: "\n").map(String.init))
-        }
-        requiredCache["\(repo)|\(base)"] = (names, Date())
+    // nil = lookup failed: CI is unknown, and the check won't act on that branch. Only successes are cached,
+    // so an empty set always means "this branch requires no checks", never "GitHub didn't answer".
+    private func requiredChecks(_ repo: String, _ base: String) async -> Set<String>? {
+        let key = "\(repo)|\(base)"
+        if let c = requiredCache[key], Date().timeIntervalSince(c.at) < 600 { return c.names }
+        func lines(_ d: Data) -> [String] { String(decoding: d, as: UTF8.self).split(separator: "\n").map(String.init) }
+        guard let prot = try? await gh(["api", "repos/\(repo)/branches/\(base)",
+                                        "-q", ".protection.required_status_checks.contexts // [] | .[]"]),
+              let rules = try? await gh(["api", "repos/\(repo)/rules/branches/\(base)", "-q",
+                                         ".[] | select(.type == \"required_status_checks\") | .parameters.required_status_checks[].context"])
+        else { return nil }
+        let names = Set(lines(prot) + lines(rules))
+        requiredCache[key] = (names, Date())
         return names
     }
 
     private var ticking = false
+    var lastChecked: Date?
+    var login: String?   // the GitHub account gh acts as; read once
 
     // Approved + CI passed + still blocked: tell once, but only on the second check in a row,
     // since GitHub shows this for a moment right after another PR merges.
@@ -303,27 +399,45 @@ final class Queue {
     func tick() async {
         guard !ticking else { return }
         ticking = true; defer { ticking = false }
+        if autoAdd { await autoAddMine() }
         var infos: [String: PRInfo] = [:]
-        var required: [String: Set<String>] = [:]
-        for base in Set(entries.map(\.base)) { required[base] = await requiredChecks(base) }
+        var unknownCI: Set<String> = []   // branches whose required checks couldn't be read this time
         for e in entries {
             guard let i = try? await view(e.url) else { continue }
             infos[e.url] = i
-            let ci = i.ci(required: required[e.base] ?? [])
+            // The target branch can change on GitHub, so take it fresh every check.
+            let required = await requiredChecks(repoOf(e.url) ?? repo, i.baseRefName)
+            let ci = required.map { i.ci(required: $0) } ?? "unknown"
+            if required == nil { unknownCI.insert(i.baseRefName) }
             // nil = first check after adding; don't announce an approval that was already there.
             if let old = e.review, old != "APPROVED", i.reviewDecision == "APPROVED" { notify("Approved: \(e.title)") }
-            set(e.url) { $0.review = i.reviewDecision ?? ""; $0.ci = ci }
+            let runs = latestRuns(i.statusCheckRollup)
+            let running = runs.filter { ($0.status != nil && $0.status != "COMPLETED") || $0.state == "PENDING" }
+            let iso = ISO8601DateFormatter()
+            set(e.url) {
+                $0.base = i.baseRefName; $0.review = i.reviewDecision ?? ""; $0.ci = ci
+                $0.approvers = (i.latestReviews ?? []).filter { $0.state == "APPROVED" }.compactMap { $0.author?.login }
+                $0.failedChecks = runs.filter { failedStates.contains($0.conclusion ?? $0.state ?? "") }
+                    .compactMap { c in (c.name ?? c.context).map { required?.contains($0) == true ? $0 : "\($0) (not required)" } }
+                $0.ciSince = running.compactMap { $0.startedAt.flatMap(iso.date(from:)) }.min()
+            }
             // Pauses are all automatic, so lift one once GitHub no longer gives a reason for it.
-            if e.paused, !decide(i, ci: ci).isPause { set(e.url) { $0.paused = false; $0.status = "queued" } }
+            if e.paused, required != nil, !decide(i, ci: ci).isPause { set(e.url) { $0.paused = false; $0.status = "queued" } }
         }
+        lastChecked = Date(); onChange()
         guard running else { return }
-        for (_, group) in Dictionary(grouping: entries.filter { !$0.paused }, by: \.base) {
+        for (base, group) in Dictionary(grouping: entries.filter { !$0.paused }, by: \.base) {
+            // Without the required checks we can't tell pass from fail: don't update, merge or pause here.
+            if unknownCI.contains(base) {
+                for e in group { set(e.url) { $0.status = "error: couldn't read required checks for \(base)" } }
+                continue
+            }
             // Merged, closed, conflicts, failed checks: handle on every PR, not just the one picked.
             var live: [(e: Entry, i: PRInfo, a: Action)] = []
             for e in group {
                 guard let i = infos[e.url] else { set(e.url) { $0.status = "error: gh pr view failed" }; continue }
                 switch decide(i, ci: e.ci ?? i.ci()) {
-                case .done: remove(e); notify("Merged \(e.title)")
+                case .done: recordMerge(e, byApp: false)
                 case .pause(let why): set(e.url) { $0.paused = true; $0.status = why }; notify("Paused \(e.title): \(why)")
                 case let a: live.append((e, i, a))
                 }
@@ -335,6 +449,8 @@ final class Queue {
             }
             guard let k else { continue }
             let (e, i, a) = live[k]
+            // Earlier gh calls in this check took seconds; you may have removed this PR or turned Running off.
+            guard running, let now = entries.first(where: { $0.url == e.url }), !now.paused, now.base == e.base else { continue }
             do {
                 switch a {
                 case .update:
@@ -343,7 +459,7 @@ final class Queue {
                 case .merge:
                     // --match-head-commit: refuse if someone pushed since we looked.
                     try await gh(["pr", "merge", e.url, "--squash", "--match-head-commit", i.headRefOid])
-                    remove(e); notify("Merged \(e.title)")
+                    recordMerge(e, byApp: true)
                 case .wait(let why):
                     setWait(e, why)
                 default: break
@@ -446,17 +562,63 @@ final class MenuController: NSObject, NSMenuDelegate {
                 menu.addItem(row)
             }
         }
+        let today = q.merged.filter { Calendar.current.isDateInToday($0.at) }
+        if !today.isEmpty {
+            menu.addItem(.separator())
+            let m = NSMenuItem(title: "Merged today (\(today.count))", action: nil, keyEquivalent: "")
+            m.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(paletteColors: [.systemGreen]))
+            let sub = NSMenu(); sub.delegate = self
+            let hm = DateFormatter(); hm.timeStyle = .short
+            for r in today.reversed() {
+                let it = action("\(short(r.title))  — \(hm.string(from: r.at))\(r.byApp ? "" : ", on GitHub")", #selector(openURL(_:)), r.url)
+                it.toolTip = "\(r.title)\nInto \(r.base). \(r.byApp ? "Merged by PR Queue." : "Merged on GitHub while queued.")"
+                sub.addItem(it)
+            }
+            m.submenu = sub
+            menu.addItem(m)
+        }
         menu.addItem(.separator())
+
+        // Grey status line: who gh acts as, and when GitHub was last checked.
+        let ago = q.lastChecked.map { Date().timeIntervalSince($0) < 5 ? "just now"
+            : RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "not yet"
+        menu.addItem(greyLine("\(q.login ?? "gh") · checked \(ago)\(q.running ? "" : " · paused")"))
+
+        let refresh = action("Refresh", #selector(checkNow)); refresh.keyEquivalent = "r"
+        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        menu.addItem(refresh)
+
+        let settings = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        let sub = NSMenu(); sub.delegate = self
         let run = action("Running", #selector(toggle)); run.state = q.running ? .on : .off
-        menu.addItem(run)
+        run.toolTip = "Off: keep checking and showing status, but don't update or merge anything."
+        sub.addItem(run)
         let order = action("Keep order", #selector(toggleOrder)); order.state = q.keepOrder ? .on : .off
         order.toolTip = "On: merge PRs in list order. Off: merge whichever approved PR is ready first."
-        menu.addItem(order)
-        let repoItem = action("Repo: \(q.repo)  (set from clipboard)", #selector(setRepo))
-        repoItem.toolTip = "Copy owner/repo or any URL in the repo, then click."
-        menu.addItem(repoItem)
-        menu.addItem(action("Check now", #selector(checkNow)))
-        menu.addItem(action("Quit", #selector(quit)))
+        sub.addItem(order)
+        let auto = action("Auto-add my approved PRs", #selector(toggleAutoAdd)); auto.state = q.autoAdd ? .on : .off
+        auto.toolTip = "Adds your open, approved, non-draft PRs in the repo. A PR you remove by hand isn't added again."
+        sub.addItem(auto)
+        if Bundle.main.bundleIdentifier != nil {
+            let login = action("Start at login", #selector(toggleLogin))
+            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            sub.addItem(login)
+        }
+        sub.addItem(.separator())
+        let repoItem = action("Repo: \(q.repo)", #selector(setRepo))
+        repoItem.toolTip = "To change: copy owner/repo or any URL in the repo, then click."
+        sub.addItem(repoItem)
+        settings.submenu = sub
+        menu.addItem(settings)
+
+        let about = action("About PR Queue", #selector(showAbout))
+        about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        menu.addItem(about)
+        menu.addItem(.separator())
+        let quit = action("Quit PR Queue", #selector(quit)); quit.keyEquivalent = "q"
+        menu.addItem(quit)
     }
 
     // Drops the "ENG-123(fix): " prefix. max: cut plain menu items, which would otherwise widen the menu;
@@ -490,7 +652,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         return item
     }
 
-    // Queued PRs are ticked and can't be added again; "Add all" skips drafts.
+    // Queued PRs are ticked and can't be added again. One PR per click, on purpose: no bulk add.
     private func addPRs(_ prs: [PRRef], to sub: NSMenu) {
         let queued = Set(q.entries.map(\.url))
         if prs.isEmpty { sub.addItem(NSMenuItem(title: "None, or still loading", action: nil, keyEquivalent: "")); return }
@@ -503,13 +665,6 @@ final class MenuController: NSObject, NSMenuDelegate {
             if queued.contains(pr.url) { m.state = .on; m.action = nil }
             m.toolTip = pr.title
             sub.addItem(m)
-        }
-        let addable = prs.filter { !queued.contains($0.url) && !$0.isDraft }.map(\.url)
-        if addable.count > 1 {
-            let all = action("Add all \(addable.count)", #selector(addAll(_:)))
-            all.representedObject = addable
-            all.toolTip = "Drafts and PRs already queued are skipped."
-            sub.addItem(all)
         }
     }
 
@@ -528,7 +683,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         label.usesSingleLineMode = true
         label.cell?.wraps = false
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        label.toolTip = "\(e.title)\n\(e.status)\nReview: \(Self.reviewText[e.review ?? "?"] ?? "unknown") · CI: \(e.ci ?? "unknown")\nClick to open in browser"
+        label.toolTip = hoverText(e)
         label.identifier = .init(e.url)
         label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(openLabel(_:))))
 
@@ -548,13 +703,31 @@ final class MenuController: NSObject, NSMenuDelegate {
         return HoverRow(label: label, buttons: buttons)
     }
 
+    // Title, status, who approved, how long CI has run, and which checks failed.
+    private func hoverText(_ e: Entry) -> String {
+        var lines = [e.title, e.status]
+        if let a = e.approvers, !a.isEmpty { lines.append("Approved by \(a.joined(separator: ", "))") }
+        else { lines.append("Review: \(Self.reviewText[e.review ?? "?"] ?? "unknown")") }
+        switch e.ci {
+        case "pending":
+            let mins = e.ciSince.map { " for \(Int(Date().timeIntervalSince($0) / 60)) min" } ?? ""
+            lines.append("CI: running\(mins)")
+        case "pass": lines.append("CI: required checks passed")
+        case "fail": lines.append("CI: a required check failed")
+        default: lines.append("CI: unknown")
+        }
+        if let f = e.failedChecks, !f.isEmpty { lines.append("Failed: \(f.joined(separator: ", "))") }
+        lines.append("Click to open in browser")
+        return lines.joined(separator: "\n")
+    }
+
     @objc func rowButton(_ b: NSButton) {
         guard let url = b.identifier?.rawValue, let e = q.entries.first(where: { $0.url == url }) else { return }
         switch Op(rawValue: b.tag) {
         case .up: q.move(e, -1)
         case .down: q.move(e, 1)
         case .retry: q.retry(e)
-        case .remove: q.remove(e)
+        case .remove: q.dismiss(e)
         case nil: break
         }
     }
@@ -619,7 +792,6 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 
     @objc func addOne(_ s: NSMenuItem) { if let u = s.representedObject as? String { Task { await q.add(u) } } }
-    @objc func addAll(_ s: NSMenuItem) { if let us = s.representedObject as? [String] { Task { await q.addAll(us) } } }
 
     @objc func addFromClipboard() {
         guard let s = NSPasteboard.general.string(forType: .string) else { return }
@@ -639,6 +811,28 @@ final class MenuController: NSObject, NSMenuDelegate {
     @objc func toggleOrder() { q.keepOrder.toggle(); checkNow() }
     @objc func checkNow() { Task { await q.tick() } }
     @objc func quit() { NSApp.terminate(nil) }
+    @objc func toggleAutoAdd() { q.autoAdd.toggle(); if q.autoAdd { checkNow() } }
+    @objc func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
+            else { try SMAppService.mainApp.register() }
+        } catch { notify("Couldn't change Start at login: \(error.localizedDescription)") }
+    }
+    @objc func openURL(_ s: NSMenuItem) {
+        if let u = s.representedObject as? String, let url = URL(string: u) { NSWorkspace.shared.open(url) }
+    }
+
+    private func greyLine(_ text: String) -> NSMenuItem {
+        let m = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        m.attributedTitle = NSAttributedString(string: text, attributes: [
+            .foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize)])
+        return m
+    }
+    @objc func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)   // a menu bar app must come forward for the panel to show
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(
+            string: "Keeps queued PRs up to date and merges them.\nUses the gh CLI and your gh login.")])
+    }
 }
 
 // MARK: - Entry
@@ -696,12 +890,23 @@ func selfTest() {
     assert(pr("BLOCKED", checks: [title, build, sher]).ci(required: req) == "pending")
     let built = PRInfo.Check(status: "COMPLETED", conclusion: "SUCCESS", state: nil, name: "Build")
     assert(pr("UNSTABLE", checks: [title, built, sher]).ci(required: req) == "pass")   // non-required fail ignored
+    // Latest run wins: an old failed validate_title followed by a passing rerun is a pass.
+    let oldFail = PRInfo.Check(status: "COMPLETED", conclusion: "FAILURE", state: nil, name: "title", startedAt: "2026-11-20T07:00:00Z")
+    let newPass = PRInfo.Check(status: "COMPLETED", conclusion: "SUCCESS", state: nil, name: "title", startedAt: "2026-11-22T17:00:00Z")
+    assert(ciOf([oldFail, newPass], required: ["title"]) == "pass")
+    assert(ciOf([newPass, oldFail], required: ["title"]) == "pass")   // order in the list doesn't matter
+    let newFail = PRInfo.Check(status: "COMPLETED", conclusion: "FAILURE", state: nil, name: "title", startedAt: "2026-11-23T08:00:00Z")
+    assert(ciOf([oldFail, newPass, newFail], required: ["title"]) == "fail")
     print("selftest ok")
 }
 
 if CommandLine.arguments.contains("--selftest") {
     selfTest()
 } else {
+    // One copy only: two would each write their own version of queue.json, and the last write would win.
+    if let id = Bundle.main.bundleIdentifier, NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
+        exit(0)
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
     let notes = NotificationDelegate()
