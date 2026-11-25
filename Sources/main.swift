@@ -248,6 +248,8 @@ final class Queue {
             Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick() } }
         }
         Task { await tick() }
+        Task { await refreshBrowse() }
+        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in Task { @MainActor in await self.refreshBrowse() } }
     }
 
     private func save() { saveList(entries, file, "queue") }
@@ -277,28 +279,36 @@ final class Queue {
     var all: [PRRef] = []
     // The one repo the app browses and accepts PRs from. Change it from the menu.
     var repo = UserDefaults.standard.string(forKey: "repo") ?? "DrivetrainAi/tesseract" {
-        didSet { UserDefaults.standard.set(repo, forKey: "repo"); mine = []; all = []; onChange() }
+        didSet { UserDefaults.standard.set(repo, forKey: "repo"); mine = []; all = []; browseLoaded = false; onChange() }
     }
 
+    var browseLoaded = false        // false: the Add PRs lists haven't loaded yet ("Loading…", not "None")
+    private var browsing = false
+
+    // Called at start, every hour, and on menu open, so the lists are usually ready before you look.
     func refreshBrowse() async {
-        func list(_ fields: String) async -> Data? {
-            try? await gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", fields])
-        }
+        guard !browsing else { return }
+        browsing = true; defer { browsing = false }
         if login == nil, let d = try? await gh(["api", "user", "-q", ".login"]) {
             login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard let d = await list("url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"),
+        guard let d = try? await gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json",
+                                     "url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"]),
               var prs = try? JSONDecoder().decode([PRRef].self, from: d) else { return }
-        var required: [String: Set<String>?] = [:]
-        for base in Set(prs.compactMap(\.baseRefName)) { required[base] = await requiredChecks(repo, base) }
+        // Show the PRs now; CI marks follow once the branches' required checks are in.
+        all = prs; mine = prs.filter { $0.author?.login == login }; browseLoaded = true; onChange()
+        let bases = Set(prs.compactMap(\.baseRefName))
+        let required = await withTaskGroup(of: (String, Set<String>?).self) { g in
+            for b in bases { g.addTask { await (b, self.requiredChecks(self.repo, b)) } }   // all branches at once
+            var r: [String: Set<String>?] = [:]
+            for await (b, names) in g { r[b] = names }
+            return r
+        }
         for k in prs.indices {
             if case let req?? = required[prs[k].baseRefName ?? ""] { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: req) }
         }
-        all = prs
-        mine = prs.filter { $0.author?.login == login }
-        onChange()
+        all = prs; mine = prs.filter { $0.author?.login == login }; onChange()
     }
-
 
     func add(_ raw: String, check: Bool = true) async {
         let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -485,9 +495,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         q.onChange = { [weak self] in
             guard let self else { return }
             refreshIcon()
-            // Results land while you look; not while a submenu is open, since a rebuild would close it.
+            // Results land while you look, submenus included: render() edits menus in place.
             // Async: a row button's click may be what changed things, and its view gets replaced.
-            if menuOpen, submenusOpen == 0, let m = item.menu { DispatchQueue.main.async { self.menuNeedsUpdate(m) } }
+            if menuOpen { DispatchQueue.main.async { self.render() } }
         }
         refreshIcon()
     }
@@ -502,89 +512,101 @@ final class MenuController: NSObject, NSMenuDelegate {
     // Rebuilt every time it opens, so it always shows current state.
     // Opening the menu starts a check; it doesn't wait for it.
     private var menuOpen = false
-    private var submenusOpen = 0
     func menuWillOpen(_ menu: NSMenu) {
-        guard menu === item.menu else { submenusOpen += 1; return }
         menuOpen = true
         Task { await q.tick() }
         Task { await q.refreshBrowse() }
     }
-    func menuDidClose(_ menu: NSMenu) {
-        if menu === item.menu { menuOpen = false; submenusOpen = 0 } else { submenusOpen = max(0, submenusOpen - 1) }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
+    func menuNeedsUpdate(_ menu: NSMenu) { render() }
+
+    // Items that own a submenu are created once and kept, so an open submenu stays open while its
+    // contents change. Everything else is rebuilt each render.
+    private var stableItems: [String: NSMenuItem] = [:]
+    private func stable(_ key: String, _ title: String) -> NSMenuItem {
+        let it = stableItems[key] ?? {
+            let n = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            n.submenu = NSMenu()
+            stableItems[key] = n
+            return n
+        }()
+        if it.title != title { it.title = title }
+        return it
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === item.menu else { return }   // submenus are built with the main menu
-        menu.removeAllItems()
-        menu.addItem(action("Add PR URL from clipboard", #selector(addFromClipboard)))
-        menu.addItem(addPRsItem())
-        menu.addItem(.separator())
-        if q.entries.isEmpty { menu.addItem(NSMenuItem(title: "Queue empty", action: nil, keyEquivalent: "")) }
+    // Makes menu.items equal want, leaving items already in place untouched.
+    private func sync(_ menu: NSMenu, _ want: [NSMenuItem]) {
+        for (i, it) in want.enumerated() {
+            if i < menu.items.count, menu.items[i] === it { continue }
+            it.menu?.removeItem(it)
+            if i < menu.items.count { menu.removeItem(at: i) }
+            menu.insertItem(it, at: i)
+        }
+        while menu.items.count > want.count { menu.removeItem(at: menu.items.count - 1) }
+    }
+
+    private func render() {
+        guard let menu = item.menu else { return }
+        var want = [action("Add PR URL from clipboard", #selector(addFromClipboard)), addPRsItem(), .separator()]
+        if q.entries.isEmpty { want.append(NSMenuItem(title: "Queue empty", action: nil, keyEquivalent: "")) }
         for (base, items) in Dictionary(grouping: q.entries, by: \.base).sorted(by: { $0.key < $1.key }) {
-            menu.addItem(NSMenuItem.sectionHeader(title: base))
+            want.append(.sectionHeader(title: base))
             for e in items {
                 let row = NSMenuItem()
                 row.view = rowView(e, up: items.first?.url != e.url, down: items.last?.url != e.url)
-                menu.addItem(row)
+                want.append(row)
             }
         }
         let today = q.merged.filter { Calendar.current.isDateInToday($0.at) }
         if !today.isEmpty {
-            menu.addItem(.separator())
-            let m = NSMenuItem(title: "Merged today (\(today.count))", action: nil, keyEquivalent: "")
+            want.append(.separator())
+            let m = stable("merged", "Merged today (\(today.count))")
             m.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(paletteColors: [.systemGreen]))
-            let sub = NSMenu(); sub.delegate = self
             let hm = DateFormatter(); hm.timeStyle = .short
-            for r in today.reversed() {
+            sync(m.submenu!, today.reversed().map { r in
                 let it = action("\(short(r.title))  — \(hm.string(from: r.at))\(r.byApp ? "" : ", on GitHub")", #selector(openURL(_:)), r.url)
                 it.toolTip = "\(r.title)\nInto \(r.base). \(r.byApp ? "Merged by PR Queue." : "Merged on GitHub while queued.")"
-                sub.addItem(it)
-            }
-            m.submenu = sub
-            menu.addItem(m)
+                return it
+            })
+            want.append(m)
         }
-        menu.addItem(.separator())
+        want.append(.separator())
 
         // Grey status line: who gh acts as, and when GitHub was last checked.
         let ago = q.lastChecked.map { Date().timeIntervalSince($0) < 5 ? "just now"
             : RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "not yet"
-        menu.addItem(greyLine("\(q.login ?? "gh") · checked \(ago)\(q.running ? "" : " · paused")"))
+        want.append(greyLine("\(q.login ?? "gh") · checked \(ago)\(q.running ? "" : " · paused")"))
 
         // Everything else lives under Settings, so the main menu is just PRs.
-        let settings = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        let settings = stable("settings", "Settings")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        let sub = NSMenu(); sub.delegate = self
+        var sub: [NSMenuItem] = []
         let refresh = action("Refresh", #selector(checkNow)); refresh.keyEquivalent = "r"
         refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        sub.addItem(refresh)
-        sub.addItem(.separator())
+        sub += [refresh, .separator()]
         let run = action("Running", #selector(toggle)); run.state = q.running ? .on : .off
         run.toolTip = "Off: keep checking and showing status, but don't update or merge anything."
-        sub.addItem(run)
         let order = action("Keep order", #selector(toggleOrder)); order.state = q.keepOrder ? .on : .off
         order.toolTip = "On: merge PRs in list order. Off: merge whichever approved PR is ready first."
-        sub.addItem(order)
         let auto = action("Auto-add my approved PRs", #selector(toggleAutoAdd)); auto.state = q.autoAdd ? .on : .off
         auto.toolTip = "Adds your open, approved, non-draft PRs in the repo. A PR you remove by hand isn't added again."
-        sub.addItem(auto)
+        sub += [run, order, auto]
         if Bundle.main.bundleIdentifier != nil {
             let login = action("Start at login", #selector(toggleLogin))
             login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            sub.addItem(login)
+            sub.append(login)
         }
-        sub.addItem(.separator())
         let repoItem = action("Repo: \(q.repo)", #selector(setRepo))
         repoItem.toolTip = "To change: copy owner/repo or any URL in the repo, then click."
-        sub.addItem(repoItem)
-        sub.addItem(.separator())
+        sub += [.separator(), repoItem, .separator()]
         let about = action("About PR Queue", #selector(showAbout))
         about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
-        sub.addItem(about)
         let quit = action("Quit PR Queue", #selector(quit)); quit.keyEquivalent = "q"
-        sub.addItem(quit)
-        settings.submenu = sub
-        menu.addItem(settings)
+        sub += [about, quit]
+        sync(settings.submenu!, sub)
+        want.append(settings)
+        sync(menu, want)
     }
 
     // Drops the "ENG-123(fix): " prefix. max: cut plain menu items, which would otherwise widen the menu;
@@ -597,32 +619,26 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     // "Add PRs ▸": my PRs first, then every other engineer as their own submenu.
     private func addPRsItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "Add PRs", action: nil, keyEquivalent: "")
-        let sub = NSMenu(); sub.delegate = self
-        sub.addItem(NSMenuItem.sectionHeader(title: "My PRs"))
-        addPRs(q.mine, to: sub)
+        let add = stable("add", "Add PRs")
+        var want = [NSMenuItem.sectionHeader(title: "My PRs")] + prItems(q.mine)
         let mine = Set(q.mine.map(\.url))
         let others = Dictionary(grouping: q.all.filter { !mine.contains($0.url) }, by: { $0.author?.login ?? "unknown" })
-        if !others.isEmpty {
-            sub.addItem(.separator())
-            sub.addItem(NSMenuItem.sectionHeader(title: "Other engineers"))
-        }
+        if !others.isEmpty { want += [.separator(), .sectionHeader(title: "Other engineers")] }
         for (login, prs) in others.sorted(by: { $0.key.lowercased() < $1.key.lowercased() }) {
             let name = prs.first?.author?.name.flatMap { $0.isEmpty ? nil : $0 } ?? login
-            let person = NSMenuItem(title: "\(name)  (\(prs.count))", action: nil, keyEquivalent: "")
-            person.submenu = NSMenu(); person.submenu!.delegate = self
-            addPRs(prs, to: person.submenu!)
-            sub.addItem(person)
+            let person = stable("eng:\(login)", "\(name)  (\(prs.count))")
+            sync(person.submenu!, prItems(prs))
+            want.append(person)
         }
-        item.submenu = sub
-        return item
+        sync(add.submenu!, want)
+        return add
     }
 
     // Queued PRs are ticked and can't be added again. One PR per click, on purpose: no bulk add.
-    private func addPRs(_ prs: [PRRef], to sub: NSMenu) {
+    private func prItems(_ prs: [PRRef]) -> [NSMenuItem] {
         let queued = Set(q.entries.map(\.url))
-        if prs.isEmpty { sub.addItem(NSMenuItem(title: "None, or still loading", action: nil, keyEquivalent: "")); return }
-        for pr in prs {
+        if prs.isEmpty { return [NSMenuItem(title: q.browseLoaded ? "None" : "Loading…", action: nil, keyEquivalent: "")] }
+        return prs.map { pr in
             let text = short("#\(pr.number) \(pr.title)") + (pr.isDraft ? "  (draft)" : "")
             let m = action(text, #selector(addOne(_:)), pr.url)
             let title = NSMutableAttributedString(attributedString: indicators(review: pr.reviewDecision ?? "", ci: pr.ci))
@@ -630,7 +646,7 @@ final class MenuController: NSObject, NSMenuDelegate {
             m.attributedTitle = title
             if queued.contains(pr.url) { m.state = .on; m.action = nil }
             m.toolTip = pr.title
-            sub.addItem(m)
+            return m
         }
     }
 
