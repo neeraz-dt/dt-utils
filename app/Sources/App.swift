@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let new = store.group(.new).count
         let (symbol, count): (String, Int?) =
             store.offline ? ("wifi.slash", nil)
-            : store.creds == nil || (store.fetchError != nil && store.tickets.isEmpty) ? ("exclamationmark.shield", nil)
+            : store.apiKey == nil || (store.fetchError != nil && store.tickets.isEmpty) ? ("exclamationmark.shield", nil)
             : new > 0 ? ("exclamationmark.triangle.fill", new)
             : ("checkmark.shield", store.group(.progress).count)
         b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "On-call Critical")
@@ -92,11 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func renderMenu() {
         menuDirty = false
         menu.removeAllItems()
-        if store.creds == nil {
+        if store.apiKey == nil {
             menu.addItem(info("Not logged in to Linear"))
             menu.addItem(.separator())
             menu.addItem(Item("Log in with API key…") { [weak self] in self?.askAPIKey() })
-            menu.addItem(Item("Log in with Linear (OAuth)…") { [weak self] in self?.askOAuth() })
         } else {
             if store.updated == nil, store.fetchError == nil {
                 menu.addItem(info("Loading Critical tickets…"))
@@ -140,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(Self.red(Item(e) { Store.shared.actionError = nil }, e))
         }
         menu.addItem(.separator())
-        if store.creds != nil {
+        if store.apiKey != nil {
             let who = store.viewer.isEmpty ? "Linear" : store.viewer
             let when = store.updated.map { " · updated \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? ""
             menu.addItem(info(who + when, size: 11))
@@ -156,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let login = Item("Launch at login") { [weak self] in self?.store.launchAtLogin.toggle() }
         login.state = store.launchAtLogin ? .on : .off
         settings.submenu?.addItem(login)
-        if store.creds != nil {
+        if store.apiKey != nil {
             settings.submenu?.addItem(.separator())
             settings.submenu?.addItem(Item("Log out of Linear", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in self?.store.logout() })
         }
@@ -275,14 +274,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func askAPIKey() {
         guard let k = ask("Linear API key", "Linear → Settings → Security & access → API keys. Stored in your Keychain.", secure: true) else { return }
         Task { await store.useKey(k) }
-    }
-
-    private func askOAuth() {
-        guard let id = ask("Linear OAuth client ID",
-                           "A Linear admin registers the app once (Settings → API → OAuth applications) with callback URL \(LinearAuth.redirect).",
-                           secure: false, value: store.clientID) else { return }
-        store.clientID = id
-        Task { await store.login() }
     }
 
     // MARK: notifications

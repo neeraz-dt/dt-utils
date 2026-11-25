@@ -59,10 +59,7 @@ final class Store: ObservableObject {
     @Published var offline = false
     @Published var reminders: [String: Date] = [:]   // ticket → when its reminder fires
     @Published var notificationsOff = false
-    @Published var creds: Creds?
-    @Published var clientID = UserDefaults.standard.string(forKey: "clientID") ?? "" {
-        didSet { UserDefaults.standard.set(clientID, forKey: "clientID") }
-    }
+    @Published var apiKey: String?
 
     // New tickets already seen. The first run only records them, so existing ones don't all fire.
     private var seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
@@ -75,7 +72,7 @@ final class Store: ObservableObject {
 
     init() {
         let (c, e) = Keychain.load()
-        creds = c
+        apiKey = c
         fetchError = e
     }
 
@@ -176,18 +173,13 @@ final class Store: ObservableObject {
 
     func group(_ g: Ticket.Group) -> [Ticket] { tickets.filter { $0.group == g } }
 
-    func refresh(retried: Bool = false) async {
-        guard var cr = creds, !refreshing else { return }   // menu open + timer can overlap
+    func refresh() async {
+        guard let key = apiKey, !refreshing else { return }   // menu open + timer can overlap
         refreshing = true
         defer { refreshing = false }
         do {
-            if cr.kind == "oauth", let exp = cr.expiry, exp < Date().addingTimeInterval(120) {
-                let fresh = try await LinearAuth.refresh(cr, clientID: clientID)
-                guard creds?.token == cr.token else { return }   // logged out or changed meanwhile
-                cr = fresh; setCreds(cr)
-            }
-            let (v, all) = try await LinearAPI.fetch(cr)
-            guard creds?.token == cr.token else { return }
+            let (v, all) = try await LinearAPI.fetch(key)
+            guard apiKey == key else { return }   // logged out or changed meanwhile
             viewer = v
             tickets = all.filter { t in
                 guard !t.hidden else { return false }
@@ -201,28 +193,13 @@ final class Store: ObservableObject {
             updated = Date()
             notifyNew()
         } catch is Unauthorized {
-            guard creds?.token == cr.token else { return }
-            guard cr.kind == "oauth", cr.refresh != nil, !retried else { return expired() }
-            do {
-                let fresh = try await LinearAuth.refresh(cr, clientID: clientID)
-                guard creds?.token == cr.token else { return }
-                setCreds(fresh)
-                refreshing = false
-                await refresh(retried: true)   // once; a second 401 logs out
-            } catch is Unauthorized {
-                expired()
-            } catch {
-                fetchError = "Couldn't refresh the Linear login: \(error.localizedDescription). Will retry."
-            }
+            guard apiKey == key else { return }
+            setKey(nil)
+            tickets = []
+            fetchError = "Linear rejected the API key. Log in again."
         } catch {
             if !offline { fetchError = error.localizedDescription }
         }
-    }
-
-    private func expired() {
-        setCreds(nil)
-        tickets = []
-        fetchError = "Linear login expired. Log in again."
     }
 
     // Only tickets still in New are announced; one assigned to you already In Progress isn't.
@@ -293,22 +270,17 @@ final class Store: ObservableObject {
 
     func open(_ t: Ticket) { if let u = URL(string: t.url) { NSWorkspace.shared.open(u) } }
 
-    func login() async {
-        do { setCreds(try await LinearAuth.login(clientID: clientID.trimmingCharacters(in: .whitespaces))); fetchError = nil; await refresh() }
-        catch { actionError = error.localizedDescription }
-    }
-
     func useKey(_ key: String) async {
-        setCreds(Creds(kind: "apikey", token: key.trimmingCharacters(in: .whitespaces)))
+        setKey(key.trimmingCharacters(in: .whitespaces))
         fetchError = nil
         await refresh()
     }
 
-    func logout() { setCreds(nil); tickets = []; viewer = ""; fetchError = nil }
+    func logout() { setKey(nil); tickets = []; viewer = ""; fetchError = nil }
 
-    private func setCreds(_ c: Creds?) {
-        creds = c
-        if let e = Keychain.save(c) { NSLog("oncall-critical: \(e)"); actionError = e }
+    private func setKey(_ k: String?) {
+        apiKey = k
+        if let e = Keychain.save(k) { NSLog("oncall-critical: \(e)"); actionError = e }
     }
 
     var launchAtLogin: Bool {

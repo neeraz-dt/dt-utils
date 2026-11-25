@@ -65,8 +65,6 @@ Then, from the menu:
 
 - **Log in with API key…:** Linear → Settings → Security & access → API keys. The key is stored in your
   Keychain.
-- **Log in with Linear (OAuth)…:** a Linear admin first registers an OAuth app with the callback URL
-  `http://localhost:53682/callback`. It uses PKCE, so there is no client secret.
 - **Launch at login**, if you want it.
 
 macOS asks once each for **notifications** and for **controlling Ghostty**. Allow both. Each rebuild is a
@@ -78,9 +76,12 @@ newly signed app, so Keychain may ask once more. Choose **Always Allow**.
 |---|---|
 | `app/Sources/App.swift` | Menu-bar item, native menu, login dialogs, notification buttons |
 | `app/Sources/Model.swift` | Ticket grouping and filters, polling, notifications, reminders, start/resume |
-| `app/Sources/Linear.swift` | Linear GraphQL query, OAuth (PKCE + local redirect), Keychain |
+| `app/Sources/Linear.swift` | Linear GraphQL query, API key in Keychain |
 | `app/Sources/Launcher.swift` | Ghostty AppleScript (new tab, focus) and running-session detection |
 | `app/build.zsh` | SwiftPM build → `.app` bundle (icon; build number = git commit count) → ad-hoc sign → install |
 | `app/Icon/make-icon.swift` | Draws `icon-1024.png` (beacon on red). Rerun after changing the design: `swift make-icon.swift icon-1024.png` |
 
 The earlier launchd poller (`poll.zsh`) and SwiftBar plugin are in git history (`265f693`).
+
+OAuth login (PKCE + local redirect) was removed because only a Linear admin can register the app. It is
+in git history at `14b638c` (`LinearAuth` in `Linear.swift`).
