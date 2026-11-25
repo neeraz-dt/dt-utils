@@ -1,7 +1,7 @@
 # oncall-critical
 
 Every 15 minutes, launchd runs `poll.zsh`. It checks Linear for **Critical** tickets that are assigned
-to me and were created in the last 7 days. For each new one, it shows a macOS dialog:
+to me and were created in the last 7 days. For each new one, it shows a native macOS alert:
 
 - **Start** opens a new tab in the Ghostty window that has the most tabs (a new window if none is
   open) and runs `claude -n ENG-X '/oncall-critical ENG-X'`. Resume later with `claude --resume ENG-X`.
@@ -54,6 +54,39 @@ launchctl print gui/$(id -u)/ai.drivetrain.oncall-critical | grep -E 'state|last
 ```
 
 Edits to `poll.zsh` apply on the next run. There is nothing to reload.
+
+## Menu bar (SwiftBar)
+
+`swiftbar/oncall.2m.zsh` adds a ⚠ icon to the menu bar. The number next to it is how many tickets are new
+(not yet started); when nothing is new, a shield icon shows the number in progress. The plugin covers
+Engineering and Product Critical tickets **assigned to me**, created in the last 14 days, plus those
+completed in the last 7 days. It refreshes every 2 minutes.
+
+One line per ticket: a dot, the tenant, and a short title.
+
+| Dot | State |
+|---|---|
+| 🔴 | new (Triage, Todo) |
+| 🟠 | in progress (In Progress, In Review) |
+| ⏳ | waiting (Dev/QA Verification, handover) |
+| ✅ | done this week (submenu) |
+
+- **Hover** over a ticket for its submenu: ID, state, age and whether the bot commented, then
+  ▶️ **Start / Resume Claude session** and 🔗 **Open in Linear**. Clicking the ticket line itself opens Linear.
+- ▶️ runs `poll.zsh --open ENG-X`, which opens a Ghostty tab. It resumes the session if one was started before
+  (`asked.tsv`); otherwise it starts `/oncall-critical ENG-X`. Starting also counts as answered, so the alert
+  doesn't ask about that ticket again.
+- Duplicate, Canceled, Parked, Backlog and Future states are hidden.
+
+Colors are emoji because SwiftBar draws SF Symbols in menus as plain white.
+
+```zsh
+brew install --cask swiftbar          # remove: brew uninstall --cask swiftbar
+defaults write com.ameba.SwiftBar PluginDirectory -string "$HOME/drivetrain/oncall-critical/swiftbar"
+open -a SwiftBar
+```
+
+The `swiftbar/` folder must contain only plugins. To change the time window, edit `DAYS` in the plugin.
 
 ## Turn off
 

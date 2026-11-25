@@ -22,10 +22,11 @@ log() { print -r -- "$(date -u +%FT%TZ) $*" >> $LOG; }
 trim_log() { [[ -f $LOG ]] && tail -n 500 $LOG > $LOG.tmp && mv $LOG.tmp $LOG; }
 
 # Answer: start | later | skip. Gives up after 10 min → later.
+# Native macOS alert: $1 = bold heading, $2 = detail text.
 ask() {
-  /usr/bin/osascript - "$1" <<'EOF' 2>/dev/null
+  /usr/bin/osascript - "$1" "$2" <<'EOF' 2>/dev/null
 on run argv
-  set r to display dialog (item 1 of argv) with title "On-call Critical" buttons {"Skip", "Later", "Start"} default button "Start" cancel button "Later" with icon caution giving up after 600
+  set r to display alert (item 1 of argv) message (item 2 of argv) as critical buttons {"Skip", "Later", "Start"} default button "Start" cancel button "Later" giving up after 600
   if gave up of r then return "later"
   if button returned of r is "Start" then return "start"
   return "skip"
@@ -67,6 +68,17 @@ end run
 OSA
 }
 
+# From the SwiftBar menu: start or resume one ticket's session. Start also counts as answered.
+case $MODE in
+  --start)  [[ $2 =~ '^[A-Z]+-[0-9]+$' ]] || exit 1
+            grep -q "^$2"$'\t' $ASKED 2>/dev/null || print -r -- "$2\tstart\t$(date -u +%FT%TZ)" >> $ASKED
+            open_ghostty "$(ghostty_cmd $2)"; exit ;;
+  --resume) [[ $2 =~ '^[A-Z]+-[0-9]+$' ]] || exit 1
+            open_ghostty "claude --resume $2"; exit ;;
+  --open)   [[ $2 =~ '^[A-Z]+-[0-9]+$' ]] || exit 1   # resume if started before, else start
+            if grep -q "^$2"$'\t'start $ASKED 2>/dev/null; then exec $0 --resume $2; else exec $0 --start $2; fi ;;
+esac
+
 if [[ $MODE == --dry-run ]]; then PROCESSED=/dev/null ASKED=/dev/null LOG=/dev/null; fi
 
 mkdir $LOCK 2>/dev/null || { log "skip: previous run still going"; exit 0; }
@@ -97,7 +109,7 @@ fi
 
 for line in $new; do
   id=${line%%$'\t'*}; title=${line#*$'\t'}
-  ans=$(ask "$id Critical: $title
+  ans=$(ask "Critical: $id" "$title
 
 Start a Claude session for it?")
   log "$id: $ans"
