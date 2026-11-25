@@ -120,10 +120,13 @@ defaults delete local.prqueue
 
 ## Develop
 
-Everything is in `Sources/main.swift`. The decision rules are pure functions checked by a self-test:
+Everything is in `Sources/App.swift`; `Sources/main.swift` only starts the app. Tests run the decision rules
+and full checks (update, merge, pause, errors) against a fake `gh`:
 
 ```sh
-swift build && .build/debug/PRQueue --selftest
+swift test
+# Command Line Tools only (no Xcode): point it at the test macros
+swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 ```
 
 `scripts/make-app.sh` builds, bundles, signs (ad-hoc), and reinstalls the app.
