@@ -147,12 +147,10 @@ func ciOf(_ all: [PRInfo.Check], required: Set<String>) -> String {
 // MARK: - Model
 
 struct PRRef: Decodable {
-    struct Who: Decodable { let login: String; let name: String? }
     let url: String
     let number: Int
     let title: String
     let isDraft: Bool
-    let author: Who?
     let baseRefName: String?
     let reviewDecision: String?
     let statusCheckRollup: [PRInfo.Check]?
@@ -245,11 +243,9 @@ final class Queue {
         // Every 60s while anything is queued (approvals, pushes and fixes happen on GitHub and need catching),
         // or while auto-add is on (it has to notice new approvals).
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
-            Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick() } }
+            Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick(mineMaxAge: 0) } }
         }
-        Task { await tick() }
-        Task { await refreshBrowse() }
-        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in Task { @MainActor in await self.refreshBrowse() } }
+        Task { await tick() }   // also loads my PRs, so Add PRs is ready before the menu opens
     }
 
     private func save() { saveList(entries, file, "queue") }
@@ -263,50 +259,40 @@ final class Queue {
     func dismiss(_ e: Entry) { dismissed.insert(e.url); remove(e) }
 
     private func autoAddMine() async {
-        struct P: Decodable { let url: String; let isDraft: Bool; let reviewDecision: String? }
-        guard let d = try? await gh(["pr", "list", "-R", repo, "--author", "@me", "--state", "open",
-                                     "--json", "url,isDraft,reviewDecision"]),
-              let prs = try? JSONDecoder().decode([P].self, from: d) else { return }
         let queued = Set(entries.map(\.url))
-        for p in prs where p.reviewDecision == "APPROVED" && !p.isDraft && !queued.contains(p.url) && !dismissed.contains(p.url) {
+        for p in mine where p.reviewDecision == "APPROVED" && !p.isDraft && !queued.contains(p.url) && !dismissed.contains(p.url) {
             await add(p.url, check: false)
             if let e = entries.first(where: { $0.url == p.url }) { notify("Auto-added \(e.title)") }
         }
     }
 
-    // For Add PRs: open PRs in the repo (first 200); mine = the ones by login.
+    // My open PRs, for Add PRs and auto-add. Others' PRs are added by link.
     var mine: [PRRef] = []
-    var all: [PRRef] = []
+    private var mineAt: Date?       // when mine was last fetched
     // The one repo the app browses and accepts PRs from. Change it from the menu.
     var repo = UserDefaults.standard.string(forKey: "repo") ?? "DrivetrainAi/tesseract" {
-        didSet { UserDefaults.standard.set(repo, forKey: "repo"); mine = []; all = []; browseLoaded = false; onChange() }
+        didSet { UserDefaults.standard.set(repo, forKey: "repo"); mine = []; mineAt = nil; browseLoaded = false; onChange() }
     }
 
-    var browseLoaded = false        // false: the Add PRs lists haven't loaded yet ("Loading…", not "None")
+    var browseLoaded = false        // false: Add PRs hasn't loaded yet ("Loading…", not "None")
     private var browsing = false
 
-    // Called at start, every hour, and on menu open, so the lists are usually ready before you look.
-    func refreshBrowse() async {
+    // Skipped if fetched within maxAge. `--author @me` goes through GitHub search (30 calls/min).
+    private func refreshMine(maxAge: TimeInterval) async {
+        if let t = mineAt, Date().timeIntervalSince(t) < maxAge { return }
         guard !browsing else { return }
         browsing = true; defer { browsing = false }
-        if login == nil, let d = try? await gh(["api", "user", "-q", ".login"]) {
-            login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        // My PRs first, since that's the section used most: ~1.8s for mine vs ~4.7s for all open PRs.
-        if let m = await listPRs(["--author", "@me"]) {
-            mine = m; browseLoaded = true; onChange()
+        if let d = try? await gh(["pr", "list", "-R", repo, "--author", "@me", "--state", "open", "--limit", "200",
+                                  "--json", "url,number,title,isDraft,baseRefName,reviewDecision,statusCheckRollup"]),
+           let m = try? JSONDecoder().decode([PRRef].self, from: d) {
+            mine = m; mineAt = Date(); browseLoaded = true; onChange()
             mine = await withCI(m); onChange()
         }
-        guard let prs = await listPRs([]) else { return }
-        all = prs; browseLoaded = true; onChange()
-        all = await withCI(prs); onChange()
-    }
-
-    private func listPRs(_ extra: [String]) async -> [PRRef]? {
-        guard let d = try? await gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json",
-                                     "url,number,title,isDraft,author,baseRefName,reviewDecision,statusCheckRollup"] + extra)
-        else { return nil }
-        return try? JSONDecoder().decode([PRRef].self, from: d)
+        // Only the grey line uses it, so it doesn't hold up the list.
+        if login == nil, let d = try? await gh(["api", "user", "-q", ".login"]) {
+            login = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            onChange()
+        }
     }
 
     // CI marks need each target branch's required checks; look up all branches at once.
@@ -387,14 +373,23 @@ final class Queue {
     }
 
     // Refresh the dots on every PR, then act on at most one PR per base branch (see pick()).
-    func tick() async {
+    // mineMaxAge: the 60s timer refetches my PRs every time; menu opens and clicks reuse a list under 2 min old.
+    func tick(mineMaxAge: TimeInterval = 120) async {
         guard !ticking else { return }
         ticking = true; defer { ticking = false }
+        await refreshMine(maxAge: mineMaxAge)
         if autoAdd { await autoAddMine() }
+        // All queued PRs at once: ~1s total instead of ~1s per PR.
+        let fetched = await withTaskGroup(of: (String, PRInfo?).self) { g in
+            for e in entries { g.addTask { await (e.url, try? self.view(e.url)) } }
+            var r: [String: PRInfo] = [:]
+            for await (url, i) in g { r[url] = i }
+            return r
+        }
         var infos: [String: PRInfo] = [:]
         var unknownCI: Set<String> = []   // branches whose required checks couldn't be read this time
         for e in entries {
-            guard let i = try? await view(e.url) else { continue }
+            guard let i = fetched[e.url] else { continue }
             infos[e.url] = i
             // The target branch can change on GitHub, so take it fresh every check.
             let required = await requiredChecks(repoOf(e.url) ?? repo, i.baseRefName)
@@ -529,7 +524,6 @@ final class MenuController: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         menuOpen = true
         Task { await q.tick() }
-        Task { await q.refreshBrowse() }
     }
     func menuDidClose(_ menu: NSMenu) { menuOpen = false }
     func menuNeedsUpdate(_ menu: NSMenu) { render() }
@@ -631,20 +625,10 @@ final class MenuController: NSObject, NSMenuDelegate {
         return t.prefix(max - 1) + "…"
     }
 
-    // "Add PRs ▸": my PRs first, then every other engineer as their own submenu.
+    // "Add PRs ▸": my open PRs. Anyone else's PR goes in by link.
     private func addPRsItem() -> NSMenuItem {
         let add = stable("add", "Add PRs")
-        var want = [NSMenuItem.sectionHeader(title: "My PRs")] + prItems(q.mine)
-        let mine = Set(q.mine.map(\.url))
-        let others = Dictionary(grouping: q.all.filter { !mine.contains($0.url) }, by: { $0.author?.login ?? "unknown" })
-        if !others.isEmpty { want += [.separator(), .sectionHeader(title: "Other engineers")] }
-        for (login, prs) in others.sorted(by: { $0.key.lowercased() < $1.key.lowercased() }) {
-            let name = prs.first?.author?.name.flatMap { $0.isEmpty ? nil : $0 } ?? login
-            let person = stable("eng:\(login)", "\(name)  (\(prs.count))")
-            sync(person.submenu!, prItems(prs))
-            want.append(person)
-        }
-        sync(add.submenu!, want)
+        sync(add.submenu!, prItems(q.mine))
         return add
     }
 
@@ -795,7 +779,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         let r = raw.contains("github.com") ? repoOf(raw) : raw
         guard let r, r.split(separator: "/").count == 2, !r.contains(" ") else { notify("Clipboard isn't owner/repo: \(raw)"); return }
         q.repo = r
-        Task { await q.refreshBrowse() }
+        Task { await q.tick() }
     }
 
     @objc func toggleOrder() { q.keepOrder.toggle(); checkNow() }

@@ -28,8 +28,8 @@ when a queued PR is paused.
 
 **Add PRs**
 - **Add PR URL from clipboard**: copy a PR link, then click.
-- **Add PRs ▸**: your open PRs first, then other engineers' PRs, each engineer in their own submenu. Click one
-  to add it. PRs already queued are ticked.
+- **Add PRs ▸**: your open PRs. Click one to add it. PRs already queued are ticked. Add anyone else's PR by
+  its link.
 
 **The queue** is grouped by target branch (`main-v4`, `preprod-v4`, …). Each row shows:
 
@@ -51,8 +51,8 @@ At the bottom: who `gh` acts as and when it last checked, then **Settings ▸**,
 
 ## How it merges
 
-Every 60 seconds while anything is queued, and whenever you open the menu, it checks each PR on GitHub. Then, for
-each target branch, it acts on at most one PR:
+Every 60 seconds while anything is queued (or Auto-add is on), and whenever you open the menu, it checks every
+queued PR on GitHub at once. Then, for each target branch, it acts on at most one PR:
 
 1. A PR that can merge now is squash-merged.
 2. Otherwise, if an approved PR is already running CI after an update, it waits for it.
@@ -109,6 +109,14 @@ Quit from the menu, turn off Start at login, then:
 rm -rf ~/Applications/"PR Queue.app" ~/Library/Application\ Support/PRQueue
 defaults delete local.prqueue
 ```
+
+## Later
+
+- **React to GitHub events instead of only polling.** `gh event listen` (preview) delivers review, merged/closed,
+  push, conflict and CI-suite events for a PR within seconds; tested working for this account on 2026-11-25. It
+  would let the app merge within seconds instead of within 60s. Polling would still be needed, less often, because
+  no event fires when another PR merges into the target branch and ours falls behind. Costs: one long-running
+  `gh` process per queued PR, subscriptions expire after 24h, events during a dropped connection are lost.
 
 ## Develop
 
