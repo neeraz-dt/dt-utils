@@ -28,7 +28,7 @@ when a queued PR is paused.
 
 **Add PRs**
 - **Add PR URL from clipboard**: copy a PR link, then click.
-- **Add PRs ▸**: your open PRs. Click one to add it. PRs already queued are ticked. Add anyone else's PR by
+- **Add PRs ▸**: your open PRs. Click one to add it; hover for **⧉** to copy its number. PRs already queued are ticked. Add anyone else's PR by
   its link.
 
 **The queue** is grouped by target branch (`main-v4`, `preprod-v4`, …). Each row shows:

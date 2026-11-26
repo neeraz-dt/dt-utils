@@ -647,14 +647,16 @@ final class MenuController: NSObject, NSMenuDelegate {
     private func prItems(_ prs: [PRRef]) -> [NSMenuItem] {
         let queued = Set(q.entries.map(\.url))
         if prs.isEmpty { return [NSMenuItem(title: q.browseLoaded ? "None" : "Loading…", action: nil, keyEquivalent: "")] }
+        // Hover rows, not plain items, so each can carry a copy button. Click the title to add.
         return prs.map { pr in
-            let text = short("#\(pr.number) \(pr.title)") + (pr.isDraft ? "  (draft)" : "")
-            let m = action(text, #selector(addOne(_:)), pr.url)
             let title = NSMutableAttributedString(attributedString: indicators(review: pr.reviewDecision ?? "", ci: pr.ci))
-            title.append(NSAttributedString(string: " " + text))
-            m.attributedTitle = title
-            if queued.contains(pr.url) { m.state = .on; m.action = nil }
-            m.toolTip = pr.title
+            let added = queued.contains(pr.url)
+            title.append(NSAttributedString(string: (added ? " ✓ " : " ") + short("#\(pr.number) \(pr.title)", max: nil)
+                                            + (pr.isDraft ? "  (draft)" : "")))
+            let m = NSMenuItem()
+            m.view = HoverRow(label: rowLabel(title, pr.url, tip: pr.title + (added ? "\nQueued" : "\nClick to add"),
+                                              click: added ? nil : #selector(addLabel(_:))),
+                              buttons: [rowButton("doc.on.doc", .copy, "Copy PR number", pr.url)])
             return m
         }
     }
@@ -664,8 +666,18 @@ final class MenuController: NSObject, NSMenuDelegate {
     private enum Op: Int { case up, down, remove, copy }
 
     private func rowView(_ e: Entry, up: Bool, down: Bool) -> NSView {
-        // One line, cut with "…". Styled text carries its own wrapping, so set it on the text too.
-        let title = NSMutableAttributedString(attributedString: rowTitle(e))
+        let label = rowLabel(rowTitle(e), e.url, tip: hoverText(e), click: #selector(openLabel(_:)))
+        var buttons: [NSView] = [rowButton("doc.on.doc", .copy, "Copy PR number", e.url)]
+        if up || down {
+            buttons += [rowButton("chevron.up", .up, "Move up", e.url, up), rowButton("chevron.down", .down, "Move down", e.url, down)]
+        }
+        buttons.append(rowButton("xmark", .remove, "Remove from queue", e.url))
+        return HoverRow(label: label, buttons: buttons)
+    }
+
+    // One line, cut with "…". Styled text carries its own wrapping, so set it on the text too.
+    private func rowLabel(_ text: NSAttributedString, _ url: String, tip: String, click: Selector?) -> NSTextField {
+        let title = NSMutableAttributedString(attributedString: text)
         let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail
         title.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: title.length))
         let label = NSTextField(labelWithAttributedString: title)
@@ -674,23 +686,18 @@ final class MenuController: NSObject, NSMenuDelegate {
         label.usesSingleLineMode = true
         label.cell?.wraps = false
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        label.toolTip = hoverText(e)
-        label.identifier = .init(e.url)
-        label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(openLabel(_:))))
+        label.toolTip = tip
+        label.identifier = .init(url)
+        if let click { label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: click)) }
+        return label
+    }
 
-        func button(_ symbol: String, _ op: Op, _ tip: String, _ on: Bool = true) -> NSButton {
-            let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!,
-                             target: self, action: #selector(rowButton(_:)))
-            b.isBordered = false; b.toolTip = tip; b.tag = op.rawValue; b.isEnabled = on
-            b.identifier = .init(e.url)
-            return b
-        }
-        var buttons: [NSView] = [button("doc.on.doc", .copy, "Copy PR number")]
-        if up || down {
-            buttons += [button("chevron.up", .up, "Move up", up), button("chevron.down", .down, "Move down", down)]
-        }
-        buttons.append(button("xmark", .remove, "Remove from queue"))
-        return HoverRow(label: label, buttons: buttons)
+    private func rowButton(_ symbol: String, _ op: Op, _ tip: String, _ url: String, _ on: Bool = true) -> NSButton {
+        let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!,
+                         target: self, action: #selector(rowButton(_:)))
+        b.isBordered = false; b.toolTip = tip; b.tag = op.rawValue; b.isEnabled = on
+        b.identifier = .init(url)
+        return b
     }
 
     // Title, status, who approved, how long CI has run, and which checks failed.
@@ -712,16 +719,23 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 
     @objc func rowButton(_ b: NSButton) {
-        guard let url = b.identifier?.rawValue, let e = q.entries.first(where: { $0.url == url }) else { return }
+        guard let url = b.identifier?.rawValue else { return }
+        if Op(rawValue: b.tag) == .copy {   // Add PRs rows too, so not only queued PRs
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(URL(string: url)?.lastPathComponent ?? "", forType: .string)
+            return
+        }
+        guard let e = q.entries.first(where: { $0.url == url }) else { return }
         switch Op(rawValue: b.tag) {
         case .up: q.move(e, -1)
         case .down: q.move(e, 1)
         case .remove: q.dismiss(e)
-        case .copy:
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(URL(string: e.url)?.lastPathComponent ?? "", forType: .string)
-        case nil: break
+        case .copy, nil: break
         }
+    }
+
+    @objc func addLabel(_ g: NSClickGestureRecognizer) {
+        if let u = g.view?.identifier?.rawValue { item.menu?.cancelTracking(); Task { await q.add(u) } }
     }
 
     @objc func openLabel(_ g: NSClickGestureRecognizer) {
@@ -779,7 +793,6 @@ final class MenuController: NSObject, NSMenuDelegate {
         return m
     }
 
-    @objc func addOne(_ s: NSMenuItem) { if let u = s.representedObject as? String { Task { await q.add(u) } } }
 
     @objc func addFromClipboard() {
         guard let s = NSPasteboard.general.string(forType: .string) else { return }
