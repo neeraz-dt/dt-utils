@@ -10,7 +10,7 @@ It uses the `gh` CLI and your existing `gh` login, so every update and merge is 
 Needs macOS 14+, the Xcode Command Line Tools (`xcode-select --install`), and `gh` logged in (`gh auth login`).
 
 ```sh
-git clone git@github.com:neeraz-dt/menubar-apps.git && cd menubar-apps/prqueue
+git clone git@github.com:neeraz-dt/dt-utils.git && cd dt-utils/prqueue
 scripts/make-app.sh                  # builds PR Queue.app and installs it to ~/Applications
 open ~/Applications/"PR Queue.app"
 ```

@@ -1,6 +1,3 @@
-# written by the /oncall-critical skill
-processed.tsv
-log.md
 .DS_Store
 app/.build/
 app/build/
