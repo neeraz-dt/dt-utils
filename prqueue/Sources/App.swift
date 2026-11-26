@@ -661,7 +661,7 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     // A PR row with inline buttons. Clicks on controls inside a row view don't close the menu,
     // unlike plain menu items, so you can reorder several times in one go.
-    private enum Op: Int { case up, down, remove }
+    private enum Op: Int { case up, down, remove, copy }
 
     private func rowView(_ e: Entry, up: Bool, down: Bool) -> NSView {
         // One line, cut with "…". Styled text carries its own wrapping, so set it on the text too.
@@ -685,7 +685,7 @@ final class MenuController: NSObject, NSMenuDelegate {
             b.identifier = .init(e.url)
             return b
         }
-        var buttons: [NSView] = []
+        var buttons: [NSView] = [button("doc.on.doc", .copy, "Copy PR number")]
         if up || down {
             buttons += [button("chevron.up", .up, "Move up", up), button("chevron.down", .down, "Move down", down)]
         }
@@ -717,6 +717,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         case .up: q.move(e, -1)
         case .down: q.move(e, 1)
         case .remove: q.dismiss(e)
+        case .copy:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(URL(string: e.url)?.lastPathComponent ?? "", forType: .string)
         case nil: break
         }
     }

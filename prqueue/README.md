@@ -42,7 +42,7 @@ when a queued PR is paused.
 
 - Hover a row for details: status, who approved, how long CI has run, which checks failed.
 - Click the title to open the PR.
-- Hover shows **↑ ↓** to reorder within a branch and **✕** to remove.
+- Hover shows **⧉** to copy the PR number, **↑ ↓** to reorder within a branch and **✕** to remove.
 
 **Merged today ▸** lists what was merged while queued, with the time.
 
