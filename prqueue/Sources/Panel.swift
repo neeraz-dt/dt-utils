@@ -216,32 +216,8 @@ struct QueueRow: View {
     }
 
     var body: some View {
-        let t = splitTitle(e.title)
-        HStack(alignment: .center, spacing: 10) {
-            StatusMarks(review: e.review, ci: e.ci)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    if e.paused { Image(systemName: "pause.fill").font(.system(size: 9)).foregroundStyle(.orange) }
-                    if needsLook { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(.yellow) }
-                    Text(t.text).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                }
-                HStack(spacing: 4) {
-                    Text(t.number).monospacedDigit()
-                    Text("·")
-                    Text(detail).lineLimit(1)
-                }
-                .font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 6)
-            if hover {
-                HStack(spacing: 2) {
-                    RowIcon(symbol: "doc.on.doc", help: "Copy PR number") { c.copyNumber(e.url) }
-                    RowIcon(symbol: "xmark", help: "Remove from queue") { c.q.dismiss(e) }
-                }
-            }
-            MethodPill(e: e, q: c.q)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 8)
+        row
+        .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(hover ? 0.06 : 0)).padding(3))
         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.a, lineWidth: 2).padding(3).opacity(dropOver ? 1 : 0))
         .contentShape(Rectangle())
@@ -257,6 +233,32 @@ struct QueueRow: View {
         .help(helpText)
     }
 
+    // One calm line: mark, title, number. The merge pill shows only when this PR differs from the default (or on
+    // hover); a second line only when something needs you. Everything else is in the hover text.
+    private var row: some View {
+        let t = splitTitle(e.title)
+        return HStack(alignment: .center, spacing: 10) {
+            StatusMarks(review: e.review, ci: e.ci)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t.text).font(.system(size: 13)).lineLimit(1)
+                if e.paused || needsLook {
+                    Label(e.status, systemImage: e.paused ? "pause.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 11)).foregroundStyle(.orange).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            if hover {
+                HStack(spacing: 2) {
+                    RowIcon(symbol: "doc.on.doc", help: "Copy PR number") { c.copyNumber(e.url) }
+                    RowIcon(symbol: "xmark", help: "Remove from queue") { c.q.dismiss(e) }
+                }
+            } else {
+                Text(t.number).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+            }
+            if hover || e.mergeMethod != nil { MethodPill(e: e, q: c.q) }
+        }
+    }
+
     // Status in plain words, plus who approved or how long CI has run.
     private var detail: String {
         var parts = [e.status]
@@ -266,7 +268,7 @@ struct QueueRow: View {
     }
 
     private var helpText: String {
-        var lines = [e.title, e.status]
+        var lines = [e.title, detail]
         if let f = e.failedChecks, !f.isEmpty { lines.append("Failed: \(f.joined(separator: ", "))") }
         lines.append("Click to open on GitHub")
         return lines.joined(separator: "\n")

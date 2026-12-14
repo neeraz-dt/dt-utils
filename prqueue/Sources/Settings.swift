@@ -353,7 +353,7 @@ struct SettingsView: View {
     private var mergingPage: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup(title: "Default merge method",
-                          footer: "To change one PR: click the Squash or Merge pill on its row in the panel.") {
+                          footer: "To change one PR: hover its row in the panel, then click the Squash or Merge pill.") {
                 HStack(spacing: 14) { methodTile(.squash); methodTile(.merge) }.padding(14)
             }
             SettingsGroup(title: "Keep order",

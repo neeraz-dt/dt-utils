@@ -14,7 +14,7 @@ It uses the `gh` CLI and your existing `gh` login, so every update and merge is 
 - **Queue across repos.** PRs are grouped by repo, then target branch, each with CI, review and who approved.
 - **Merges for you.** Keeps PRs up to date with their branch, waits for required CI and approval, then merges, one
   PR per branch at a time.
-- **Squash or merge commit**, with a default and a per-PR switch (the pill on each row).
+- **Squash or merge commit**, with a default and a per-PR switch (the pill on the row).
 - **Drag to reorder**, or turn on Keep order for a branch to merge strictly in list order.
 - **Notifications** with Open PR and Remove from queue buttons.
 - **Tells you when `gh` breaks**: one banner instead of a wall of errors.
@@ -84,12 +84,14 @@ Keep order is on for it. Each row shows:
 | ⚠ | Needs a look: conflict, draft, closed, error, or blocked for a reason the app can't see |
 | ⏸ | Paused: the app won't act on it until the reason goes away |
 
-- The second line: PR number, status, how long CI has run, who approved. Hover for failed checks.
+- One line per PR: marks, title, PR number. A second, orange line appears only when the PR needs you (paused, conflict,
+  draft), with the reason.
+- Hover a row for its status, how long CI has run, who approved and which checks failed.
 - Click a row to open the PR.
-- **Squash / Merge** on the right is how this PR merges; click to switch it for this PR. It's colored when it
-  differs from the default (Settings → Merging).
+- The merge pill (**Squash / Merge**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
+  Click it to switch how that PR merges.
 - Drag a row onto another row of the same branch to take its place.
-- Hover shows **⧉** to copy the PR number and **✕** to remove.
+- Hover also shows **⧉** to copy the PR number and **✕** to remove.
 
 **Merged today** (at the bottom) lists what was merged while queued, with the time.
 
@@ -124,7 +126,7 @@ checked again.
 | General | Running | Off: keeps checking and showing status, but doesn't update or merge |
 | General | Auto-add my approved PRs | Adds your open, approved, non-draft PRs. A PR you remove with ✕ isn't added again |
 | General | Start at login | Starts the app when you log in |
-| Merging | Default merge method | Squash (default) or Merge commit. Change one PR with the pill on its row in the panel |
+| Merging | Default merge method | Squash (default) or Merge commit. Change one PR with the pill on its row (hover it) |
 | Merging | Keep order | Per target branch. On: merges strictly in list order. Off (default): whichever approved PR is ready first. Lists branches with PRs queued |
 | Repos | Repos | The repos **Your PRs** lists |
 | Notifications | Tell me when | One switch per kind: approved, merged, paused, blocked, auto-added |
