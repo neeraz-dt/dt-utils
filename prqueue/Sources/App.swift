@@ -643,9 +643,10 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         Task { try? await Task.sleep(for: .seconds(10)); await checkForUpdate() }
         q.onChange = { [weak self] in
             guard let self else { return }
-            objectWillChange.send()
             refreshIcon()
-            if panel.isVisible { DispatchQueue.main.async { self.placePanel() } }   // after SwiftUI lays out the new content
+            guard panel.isVisible else { return }   // hidden: skip the redraw; showPanel catches up
+            objectWillChange.send()
+            DispatchQueue.main.async { self.placePanel() }   // after SwiftUI lays out the new content
         }
         refreshIcon()
     }
@@ -675,9 +676,11 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
 
     @objc func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
 
-    // The SwiftUI view exists only while the panel is open: a hidden one kept ~7 MB and redrew on every check.
+    // The view is built on first open (saves ~8 MB until then) and kept: rebuilding it took ~40 ms per open,
+    // reusing it under 1 ms. It doesn't redraw while hidden; this one redraw brings it up to date.
     func showPanel() {
-        panel.contentView = NSHostingView(rootView: PanelView(c: self))
+        if panel.contentView == nil { panel.contentView = NSHostingView(rootView: PanelView(c: self)) }
+        objectWillChange.send()
         placePanel()
         panel.makeKeyAndOrderFront(nil)
         item.button?.highlight(true)
@@ -686,7 +689,6 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
 
     func hidePanel() {
         panel.orderOut(nil)
-        panel.contentView = nil
         item.button?.highlight(false)
     }
 
