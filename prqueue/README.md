@@ -11,6 +11,7 @@ Needs macOS 14+ on Apple Silicon and Homebrew.
 
 ```sh
 brew tap neeraz-dt/dt-utils https://github.com/neeraz-dt/dt-utils
+brew trust neeraz-dt/dt-utils          # newer Homebrew refuses taps outside homebrew/ until trusted
 brew install --cask prqueue          # also installs gh
 open -a "PR Queue"
 ```

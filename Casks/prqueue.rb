@@ -10,7 +10,7 @@ cask "prqueue" do
   homepage "https://github.com/neeraz-dt/dt-utils/tree/main/prqueue"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
   depends_on formula: "gh"
 
   app "PR Queue.app"
