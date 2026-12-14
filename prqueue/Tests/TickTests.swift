@@ -4,7 +4,7 @@ import Testing
 
 // Full checks (Queue.tick) against a fake gh: what gets updated, merged, paused, and what is left alone.
 
-func url(_ n: Int) -> String { "https://github.com/o/r/pull/\(n)" }
+func url(_ n: Int, _ repo: String = "o/r") -> String { "https://github.com/\(repo)/pull/\(n)" }
 let buildOK = PRInfo.Check(status: "COMPLETED", conclusion: "SUCCESS", state: nil, name: "Build")
 let buildRunning = PRInfo.Check(status: "IN_PROGRESS", conclusion: nil, state: nil, name: "Build")
 let buildFailed = PRInfo.Check(status: "COMPLETED", conclusion: "FAILURE", state: nil, name: "Build")
@@ -24,10 +24,11 @@ struct GHError: LocalizedError {
     var notes: [String] = []
     var mergeError: String?        // gh pr merge fails with this
     var onMerge: () -> Void = {}
+    var viewError: String?         // gh pr view fails with this
 
     func pr(_ n: Int, _ mergeState: String, base: String = "main", state: String = "OPEN",
-            review: String? = "APPROVED", checks: [PRInfo.Check] = [buildOK]) {
-        prs[url(n)] = PRInfo(number: n, title: "PR \(n)", state: state, isDraft: false, baseRefName: base,
+            review: String? = "APPROVED", checks: [PRInfo.Check] = [buildOK], repo: String = "o/r") {
+        prs[url(n, repo)] = PRInfo(number: n, title: "PR \(n)", state: state, isDraft: false, baseRefName: base,
                              headRefOid: "sha\(n)", mergeStateStatus: mergeState, statusCheckRollup: checks,
                              reviewDecision: review)
     }
@@ -36,16 +37,16 @@ struct GHError: LocalizedError {
         let n = a.count > 2 ? String(a[2].split(separator: "/").last ?? "") : ""
         switch (a[0], a[1]) {
         case ("pr", "view"):
-            guard let p = prs[a[2]] else { throw GHError("no such PR") }
+            guard let p = prs[a[2]] else { throw GHError(viewError ?? "no such PR") }
             return try JSONEncoder().encode(p)
-        case ("pr", "list"): return Data(mine.utf8)
+        case ("pr", "list"): return Data((a[3] == "o/r" ? mine : "[]").utf8)   // -R <repo>
         case ("pr", "update-branch"):
             did.append("update \(n)")
             prs[a[2]]!.mergeStateStatus = "BLOCKED"; prs[a[2]]!.statusCheckRollup = [buildRunning]
         case ("pr", "merge"):
-            // Must squash, and only the commit we looked at.
-            #expect(Array(a.suffix(3)) == ["--squash", "--match-head-commit", prs[a[2]]!.headRefOid])
-            did.append("merge \(n)"); onMerge()
+            // Only the commit we looked at.
+            #expect(Array(a.suffix(2)) == ["--match-head-commit", prs[a[2]]!.headRefOid])
+            did.append(a[3] == "--squash" ? "merge \(n)" : "merge \(n) \(a[3])"); onMerge()
             if let e = mergeError { throw GHError(e) }
             prs[a[2]]!.state = "MERGED"
         case ("api", "user"): return Data("me\n".utf8)
@@ -61,10 +62,10 @@ struct GHError: LocalizedError {
 @MainActor func makeQueue(_ gh: FakeGitHub, _ ns: Int..., dir: URL? = nil) async -> Queue {
     let d = UserDefaults(suiteName: "PRQueueTests")!
     d.removePersistentDomain(forName: "PRQueueTests")
-    d.set("o/r", forKey: "repo")
+    d.set(["o/r"], forKey: "repos")
     let q = Queue(dir: dir ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
                   defaults: d, gh: { try await gh.run($0) },
-                  notify: { s in MainActor.assumeIsolated { gh.notes.append(s) } })
+                  notify: { n in MainActor.assumeIsolated { gh.notes.append(n.text) } })
     for n in ns { await q.add(url(n), check: false) }
     return q
 }
@@ -136,7 +137,7 @@ extension Queue {
     @Test func keepOrderWaitsForFirst() async {
         gh.pr(1, "BLOCKED", review: "REVIEW_REQUIRED"); gh.pr(2, "CLEAN")
         let q = await makeQueue(gh, 1, 2)
-        q.keepOrder = true
+        q.keepOrder = ["o/r|main"]
         await q.tick()
         #expect(gh.did.isEmpty)
         #expect(q.entry(1)?.status == "review: waiting for approval")
@@ -281,12 +282,104 @@ extension Queue {
         #expect(gh.notes == ["Approved: #1 PR 1"])
     }
 
-    @Test func addRejectsOtherRepoAndDuplicates() async {
-        gh.pr(1, "CLEAN")
+    // A kind switched off in Settings sends nothing.
+    @Test func mutedApprovalIsSilent() async {
+        gh.pr(1, "BLOCKED", review: "REVIEW_REQUIRED")
+        let q = await makeQueue(gh, 1)
+        q.mutedNotes = ["approved"]
+        await q.tick()
+        gh.pr(1, "BLOCKED", checks: [buildRunning])
+        await q.tick()
+        #expect(gh.notes.isEmpty)
+    }
+
+    // A PR from a repo not in the list is added, and so is its repo. Duplicates and junk are not.
+    @Test func addOtherRepoAndRejectDuplicates() async {
+        gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN", repo: "x/y")
         let q = await makeQueue(gh, 1, 1)
-        await q.add("https://github.com/x/y/pull/1", check: false)
-        #expect(q.queued == ["#1 PR 1"])
-        #expect(gh.notes == ["Not a o/r PR: https://github.com/x/y/pull/1"])
+        await q.add(url(2, "x/y"), check: false)
+        await q.add("not a link", check: false)
+        #expect(q.queued == ["#1 PR 1", "#2 PR 2"])
+        #expect(q.repos == ["o/r", "x/y"])
+        #expect(gh.notes == ["Not a PR link: not a link"])
+    }
+
+    // `main` in two repos are separate merge lines: one merge each in the same check.
+    @Test func sameBranchInTwoRepos() async {
+        gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN"); gh.pr(3, "CLEAN", repo: "x/y")
+        let q = await makeQueue(gh, 1, 2)
+        await q.add(url(3, "x/y"), check: false)
+        await q.tick()
+        #expect(gh.did.sorted() == ["merge 1", "merge 3"])
+        #expect(moved(q.entries, url(2), onto: url(3, "x/y")).map(\.url) == q.entries.map(\.url))   // other repo's line
+    }
+
+    // Default squash; a PR can flip to a merge commit, and flipping back follows the default again.
+    @Test func mergeMethodPerPR() async {
+        gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN", base: "pre"); gh.pr(3, "CLEAN", base: "x")
+        gh.required["x"] = ["Build"]
+        let q = await makeQueue(gh, 1, 2, 3)
+        q.toggleMergeMethod(q.entry(2)!)
+        q.toggleMergeMethod(q.entry(3)!); q.toggleMergeMethod(q.entry(3)!)
+        #expect(q.entry(2)?.mergeMethod == .merge && q.entry(3)?.mergeMethod == nil)
+        await q.tick()
+        #expect(gh.did.sorted() == ["merge 1", "merge 2 --merge", "merge 3"])
+    }
+
+    // Keep order is per branch: on for main only, so pre merges whichever is ready.
+    @Test func keepOrderPerBranch() async {
+        gh.pr(1, "BLOCKED", review: "REVIEW_REQUIRED"); gh.pr(2, "CLEAN")
+        gh.pr(3, "BLOCKED", base: "pre", review: "REVIEW_REQUIRED"); gh.pr(4, "CLEAN", base: "pre")
+        let q = await makeQueue(gh, 1, 2, 3, 4)
+        q.keepOrder = ["o/r|main"]
+        await q.tick()
+        #expect(gh.did == ["merge 4"])
+    }
+
+    // The old one-switch Keep order turns on every branch queued at upgrade.
+    @Test func oldKeepOrderCarriesOver() async {
+        gh.pr(1, "BLOCKED"); gh.pr(2, "BLOCKED", base: "pre")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        _ = await makeQueue(gh, 1, 2, dir: dir)
+        let d = UserDefaults(suiteName: "PRQueueTests")!
+        d.removePersistentDomain(forName: "PRQueueTests")
+        d.set(true, forKey: "keepOrder")
+        let q = Queue(dir: dir, defaults: d, gh: { _ in Data() }, notify: { _ in })
+        #expect(q.keepOrder == ["o/r|main", "o/r|pre"])
+    }
+
+    // Logged out: one problem for the whole app, cleared by the next call that works.
+    @Test func ghLoggedOut() async {
+        gh.pr(1, "BLOCKED")
+        let q = await makeQueue(gh, 1)
+        let saved = gh.prs; gh.prs = [:]
+        gh.viewError = "To get started with GitHub CLI, please run:  gh auth login"
+        await q.tick()
+        #expect(q.ghProblem == "gh is logged out")
+        gh.prs = saved; gh.viewError = nil
+        await q.tick()
+        #expect(q.ghProblem == nil)
+    }
+
+    // Older builds kept one repo under "repo".
+    @Test func oldSingleRepoSettingCarriesOver() {
+        let d = UserDefaults(suiteName: "PRQueueTests")!
+        d.removePersistentDomain(forName: "PRQueueTests")
+        d.set("a/b", forKey: "repo")
+        let q = Queue(dir: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                      defaults: d, gh: { _ in Data() }, notify: { _ in })
+        #expect(q.repos == ["a/b"])
+    }
+
+    // Never set a repo (used the old default): take the repos of PRs already queued.
+    @Test func reposFromQueuedPRs() async {
+        gh.pr(1, "BLOCKED")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        _ = await makeQueue(gh, 1, dir: dir)
+        let d = UserDefaults(suiteName: "PRQueueTests")!
+        d.removePersistentDomain(forName: "PRQueueTests")
+        let q = Queue(dir: dir, defaults: d, gh: { _ in Data() }, notify: { _ in })
+        #expect(q.repos == ["o/r"])
     }
 
     @Test func queueSurvivesRestart() async {

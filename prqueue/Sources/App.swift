@@ -1,6 +1,6 @@
 import AppKit
+import SwiftUI
 import UserNotifications
-import ServiceManagement
 
 // MARK: - gh
 
@@ -26,27 +26,30 @@ struct PRInfo: Codable {
     func ci(required: Set<String> = []) -> String { ciOf(statusCheckRollup, required: required) }
 }
 
-func ghCLI(_ args: [String]) async throws -> Data {
+func ghCLI(_ args: [String]) async throws -> Data { try await runCLI(["gh"] + args) }
+
+// Runs a command-line tool (args[0], found on PATH). A missing tool fails with code 127, from env.
+func runCLI(_ args: [String], timeout: Double = 120) async throws -> Data {
     try await Task.detached {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = ["gh"] + args
+        p.arguments = args
         // GUI apps don't get the shell PATH.
         p.environment = ProcessInfo.processInfo.environment.merging(
             ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]) { _, new in new }
         let out = Pipe(), err = Pipe()
         p.standardOutput = out; p.standardError = err
         try p.run()
-        // Read stderr alongside stdout (a full stderr pipe would block gh), and kill gh after 120s:
+        // Read stderr alongside stdout (a full stderr pipe would block gh), and kill it after the timeout:
         // a hung gh would otherwise hold the check open and every later check would be skipped.
         let errRead = Task.detached { err.fileHandleForReading.readDataToEndOfFile() }
         let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: killer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         let errData = await errRead.value
         p.waitUntilExit(); killer.cancel()
         if p.terminationReason == .uncaughtSignal {
-            throw NSError(domain: "gh", code: -1, userInfo: [NSLocalizedDescriptionKey: "gh timed out or was killed: gh \(args.prefix(2).joined(separator: " "))"])
+            throw NSError(domain: "gh", code: -1, userInfo: [NSLocalizedDescriptionKey: "\(args[0]) timed out or was killed: \(args.prefix(3).joined(separator: " "))"])
         }
         guard p.terminationStatus == 0 else {
             throw NSError(domain: "gh", code: Int(p.terminationStatus), userInfo: [
@@ -57,11 +60,38 @@ func ghCLI(_ args: [String]) async throws -> Data {
     }.value
 }
 
+// What a notification is about. Each kind but problem can be switched off in Settings → Notifications.
+enum NoteKind: String { case approved, merged, paused, blocked, added, problem }
+
+struct Note {
+    let kind: NoteKind
+    let text: String
+    var url: String?   // nil: no buttons
+}
+
+// Banner buttons. "pr" is for PRs still queued; "done" (merged) can only be opened.
+let noteCategories: Set<UNNotificationCategory> = [
+    UNNotificationCategory(identifier: "pr", actions: [
+        UNNotificationAction(identifier: "open", title: "Open PR", options: [.foreground]),
+        UNNotificationAction(identifier: "remove", title: "Remove from queue", options: [.destructive]),
+    ], intentIdentifiers: []),
+    UNNotificationCategory(identifier: "done", actions: [
+        UNNotificationAction(identifier: "open", title: "Open PR", options: [.foreground]),
+    ], intentIdentifiers: []),
+]
+
+func postNotification(_ note: Note) {
+    let category = note.url == nil ? "" : note.kind == .merged ? "done" : "pr"
+    postNotification(note.text, url: note.url, category: category)
+}
+
 // Inside PR Queue.app: real notifications under the app's own name. Run bare (swift run): osascript.
-func postNotification(_ text: String) {
+func postNotification(_ text: String, url: String? = nil, category: String = "") {
     if Bundle.main.bundleIdentifier != nil {
         let c = UNMutableNotificationContent()
         c.title = "PR Queue"; c.body = text
+        c.categoryIdentifier = category
+        if let url { c.userInfo = ["url": url] }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
         return
     }
@@ -73,11 +103,23 @@ func postNotification(_ text: String) {
     try? p.run()
 }
 
-// Show banners even though the app counts as "in front" while its menu is open.
 final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    // Button id ("open", "remove", or the default click) and the PR link. Set once the menu controller exists.
+    var onAction: (String, String) -> Void = { _, _ in }
+
+    // Show banners even though the app counts as "in front" while its panel is open.
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
         done([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        if let url = r.notification.request.content.userInfo["url"] as? String {
+            let id = r.actionIdentifier
+            DispatchQueue.main.async { self.onAction(id, url) }
+        }
+        done()
     }
 }
 
@@ -154,6 +196,7 @@ struct PRRef: Decodable {
     let reviewDecision: String?
     let statusCheckRollup: [PRInfo.Check]?
     var ci: String? = nil   // filled after fetching, from the branch's required checks
+    var repo: String { repoOf(url) ?? "" }
 }
 
 // "https://github.com/Owner/repo/pull/6800" → "Owner/repo"
@@ -161,6 +204,29 @@ func repoOf(_ url: String) -> String? {
     let parts = URL(string: url)?.pathComponents ?? []   // ["/", "Owner", "repo", "pull", "6800"]
     return parts.count >= 3 ? "\(parts[1])/\(parts[2])" : nil
 }
+
+// "owner/repo", or any GitHub link inside the repo → "owner/repo". nil if it's neither.
+func parseRepo(_ raw: String) -> String? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let parts = ((s.contains("github.com") ? repoOf(s) : s) ?? "").split(separator: "/")
+    guard parts.count == 2, !s.contains(" ") else { return nil }
+    return parts.joined(separator: "/")
+}
+
+// "DrivetrainAi/tesseract" → "tesseract", for menu headers.
+func repoName(_ repo: String) -> String { String(repo.split(separator: "/").last ?? "") }
+
+// gh missing (env exits 127) or not logged in. nil: some other failure, like one PR or the network.
+func ghProblemOf(_ error: Error) -> String? {
+    let e = error as NSError
+    if e.code == 127 { return "gh isn't installed" }
+    let m = e.localizedDescription.lowercased()
+    let loggedOut = ["gh auth login", "bad credentials", "authentication", "not logged", "token is invalid"].contains { m.contains($0) }
+    return loggedOut ? "gh is logged out" : nil
+}
+
+// Version strings compared number by number, so 1.10 is newer than 1.9.
+func isNewer(_ a: String, than b: String) -> Bool { a.compare(b, options: .numeric) == .orderedDescending }
 
 struct Entry: Codable {
     let url: String
@@ -174,6 +240,16 @@ struct Entry: Codable {
     var approvers: [String]?   // for the hover text
     var failedChecks: [String]?
     var ciSince: Date?         // earliest start among checks still running
+    var mergeMethod: MergeMethod?   // nil: the default from Settings
+
+    var repo: String { repoOf(url) ?? "" }
+    // PRs merge one at a time per target branch. `main` in two repos are two separate lines.
+    var branchKey: String { "\(repo.lowercased())|\(base)" }
+}
+
+enum MergeMethod: String, Codable, CaseIterable {
+    case squash, merge
+    var label: String { self == .squash ? "Squash" : "Merge commit" }
 }
 
 struct Merged: Codable {
@@ -199,12 +275,16 @@ func saveList<T: Encodable>(_ list: [T], _ file: URL, _ what: String) {
 }
 
 // Order only matters among PRs into the same branch, so moves swap with those. by: -1 up, +1 down.
-func moved(_ list: [Entry], _ url: String, _ by: Int) -> [Entry] {
+// Drag and drop: url takes target's place in their merge line; the PRs between shift by one.
+// Different lines (or unknown urls): no change.
+func moved(_ list: [Entry], _ url: String, onto target: String) -> [Entry] {
+    guard let key = list.first(where: { $0.url == url })?.branchKey else { return list }
+    let slots = list.indices.filter { list[$0].branchKey == key }
+    var line = slots.map { list[$0] }
+    guard let from = line.firstIndex(where: { $0.url == url }), let to = line.firstIndex(where: { $0.url == target }) else { return list }
+    line.insert(line.remove(at: from), at: to)
     var l = list
-    guard let base = l.first(where: { $0.url == url })?.base else { return l }
-    let same = l.indices.filter { l[$0].base == base }
-    guard let pos = same.firstIndex(where: { l[$0].url == url }), same.indices.contains(pos + by) else { return l }
-    l.swapAt(same[pos], same[pos + by])
+    for (slot, e) in zip(slots, line) { l[slot] = e }
     return l
 }
 
@@ -213,17 +293,48 @@ final class Queue {
     var onChange: () -> Void = {}
     var entries: [Entry] = [] { didSet { save(); onChange() } }
     var running = true { didSet { onChange() } }
-    var keepOrder = false {
-        didSet { defaults.set(keepOrder, forKey: "keepOrder"); onChange() }
+    // Branches (Entry.branchKey) that merge strictly in list order. Others: whichever approved PR is ready first.
+    var keepOrder: Set<String> = [] {
+        didSet { defaults.set(Array(keepOrder), forKey: "keepOrderBranches"); onChange() }
     }
-    nonisolated static let appDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("PRQueue")
+    // How PRs merge unless a PR says otherwise (Entry.mergeMethod).
+    var mergeMethod = MergeMethod.squash {
+        didSet { defaults.set(mergeMethod.rawValue, forKey: "mergeMethod"); onChange() }
+    }
+    // PRQUEUE_DIR: a separate queue to try things on, without touching your real one.
+    nonisolated static let appDir = ProcessInfo.processInfo.environment["PRQUEUE_DIR"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PRQueue")
     private let file: URL
     private let mergedFile: URL
     // Tests pass a temp folder, their own defaults and a fake gh.
     private let defaults: UserDefaults
-    let gh: ([String]) async throws -> Data
-    let notify: (String) -> Void
+    private let ghRaw: ([String]) async throws -> Data
+
+    // Set while gh is missing or logged out: then every call fails, so the panel shows one banner for it.
+    var ghProblem: String? { didSet { if ghProblem != oldValue { onChange() } } }
+
+    // Every gh call goes through here, so any call can notice gh broke and any success clears it.
+    func gh(_ args: [String]) async throws -> Data {
+        do {
+            let d = try await ghRaw(args)
+            ghProblem = nil
+            return d
+        } catch {
+            if let p = ghProblemOf(error) { ghProblem = p }
+            throw error
+        }
+    }
+    let notify: (Note) -> Void
+
+    // Kinds switched off in Settings → Notifications.
+    var mutedNotes: Set<String> = [] {
+        didSet { defaults.set(Array(mutedNotes), forKey: "mutedNotes"); onChange() }
+    }
+
+    private func tell(_ kind: NoteKind, _ text: String, _ url: String) {
+        if mutedNotes.contains(kind.rawValue) { return }
+        notify(Note(kind: kind, text: text, url: url))
+    }
 
     // What was merged while queued, newest last. Kept 30 days.
     var merged: [Merged] = [] { didSet { saveList(merged, mergedFile, "merge history"); onChange() } }
@@ -237,15 +348,22 @@ final class Queue {
     }
 
     init(dir: URL = Queue.appDir, defaults: UserDefaults = .standard,
-         gh: @escaping ([String]) async throws -> Data = ghCLI, notify: @escaping (String) -> Void = postNotification) {
+         gh: @escaping ([String]) async throws -> Data = ghCLI, notify: @escaping (Note) -> Void = postNotification) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("queue.json"); mergedFile = dir.appendingPathComponent("merged.json")
-        self.defaults = defaults; self.gh = gh; self.notify = notify
-        keepOrder = defaults.bool(forKey: "keepOrder")
+        self.defaults = defaults; self.ghRaw = gh; self.notify = notify
         autoAdd = defaults.bool(forKey: "autoAdd")
         dismissed = Set(defaults.stringArray(forKey: "dismissed") ?? [])
-        repo = defaults.string(forKey: "repo") ?? "DrivetrainAi/tesseract"
+        mergeMethod = defaults.string(forKey: "mergeMethod").flatMap(MergeMethod.init) ?? .squash
         entries = loadList(file, "queue")
+        // Older builds had one Keep order switch for all branches: on → every branch queued now.
+        mutedNotes = Set(defaults.stringArray(forKey: "mutedNotes") ?? [])
+        keepOrder = Set(defaults.stringArray(forKey: "keepOrderBranches")
+            ?? (defaults.bool(forKey: "keepOrder") ? entries.map(\.branchKey) : []))
+        // Older builds kept one repo under "repo", or used DrivetrainAi/tesseract when unset: carry over
+        // the saved one, else the repos of PRs already queued.
+        repos = defaults.stringArray(forKey: "repos") ?? defaults.string(forKey: "repo").map { [$0] }
+            ?? entries.map(\.repo).reduce(into: []) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } }
         merged = loadList(mergedFile, "merge history").filter { Date().timeIntervalSince($0.at) < 30 * 86400 }
     }
 
@@ -262,7 +380,7 @@ final class Queue {
 
     private func recordMerge(_ e: Entry, byApp: Bool) {
         merged.append(Merged(url: e.url, title: e.title, base: e.base, at: Date(), byApp: byApp))
-        remove(e); notify("Merged \(e.title)")
+        remove(e); tell(.merged, "Merged \(e.title)", e.url)
     }
 
     // Removed from the menu by hand: don't auto-add it again.
@@ -272,17 +390,18 @@ final class Queue {
         let queued = Set(entries.map(\.url))
         for p in mine where p.reviewDecision == "APPROVED" && !p.isDraft && !queued.contains(p.url) && !dismissed.contains(p.url) {
             await add(p.url, check: false)
-            if let e = entries.first(where: { $0.url == p.url }) { notify("Auto-added \(e.title)") }
+            if let e = entries.first(where: { $0.url == p.url }) { tell(.added, "Auto-added \(e.title)", e.url) }
         }
     }
 
-    // My open PRs, for Add PRs and auto-add. Others' PRs are added by link.
+    // My open PRs in every repo, for Add PRs and auto-add. Others' PRs are added by link.
     var mine: [PRRef] = []
     private var mineAt: Date?       // when mine was last fetched
-    // The one repo the app browses and accepts PRs from. Change it from the menu.
-    var repo = "" {
-        didSet { defaults.set(repo, forKey: "repo"); mine = []; mineAt = nil; browseLoaded = false; onChange() }
+    // Repos whose open PRs Add PRs lists. Set in Setup; a PR link from a new repo adds that repo.
+    var repos: [String] = [] {
+        didSet { defaults.set(repos, forKey: "repos"); mine = []; mineAt = nil; browseLoaded = false; onChange() }
     }
+    func hasRepo(_ r: String) -> Bool { repos.contains { $0.lowercased() == r.lowercased() } }
 
     var browseLoaded = false        // false: Add PRs hasn't loaded yet ("Loading…", not "None")
     private var browsing = false
@@ -292,9 +411,22 @@ final class Queue {
         if let t = mineAt, Date().timeIntervalSince(t) < maxAge { return }
         guard !browsing else { return }
         browsing = true; defer { browsing = false }
-        if let d = try? await gh(["pr", "list", "-R", repo, "--author", "@me", "--state", "open", "--limit", "200",
-                                  "--json", "url,number,title,isDraft,baseRefName,reviewDecision,statusCheckRollup"]),
-           let m = try? JSONDecoder().decode([PRRef].self, from: d) {
+        // One list per repo, all at once. A repo that fails (no access, renamed) is left out, not fatal;
+        // if every repo fails (offline), keep the old list.
+        let lists = await withTaskGroup(of: (String, [PRRef]?).self) { g in
+            for r in repos {
+                g.addTask {
+                    let d = try? await self.gh(["pr", "list", "-R", r, "--author", "@me", "--state", "open", "--limit", "200",
+                        "--json", "url,number,title,isDraft,baseRefName,reviewDecision,statusCheckRollup"])
+                    return (r, d.flatMap { try? JSONDecoder().decode([PRRef].self, from: $0) })
+                }
+            }
+            var out: [String: [PRRef]] = [:]
+            for await (r, m) in g { out[r] = m }
+            return out
+        }
+        if repos.isEmpty || lists.values.contains(where: { $0 != nil }) {
+            let m = repos.flatMap { lists[$0].flatMap { $0 } ?? [] }
             mine = m; mineAt = Date(); browseLoaded = true; onChange()
             mine = await withCI(m); onChange()
         }
@@ -305,17 +437,20 @@ final class Queue {
         }
     }
 
-    // CI marks need each target branch's required checks; look up all branches at once.
+    // CI marks need each target branch's required checks; look up all (repo, branch) pairs at once.
     private func withCI(_ prs: [PRRef]) async -> [PRRef] {
+        func key(_ p: PRRef) -> String { "\(p.repo)|\(p.baseRefName ?? "")" }
         let required = await withTaskGroup(of: (String, Set<String>?).self) { g in
-            for b in Set(prs.compactMap(\.baseRefName)) { g.addTask { await (b, self.requiredChecks(self.repo, b)) } }
+            for p in prs where p.baseRefName != nil {
+                g.addTask { await (key(p), self.requiredChecks(p.repo, p.baseRefName!)) }   // cached: repeats are free
+            }
             var r: [String: Set<String>?] = [:]
-            for await (b, names) in g { r[b] = names }
+            for await (k, names) in g { r[k] = names }
             return r
         }
         var prs = prs
         for k in prs.indices {
-            if case let req?? = required[prs[k].baseRefName ?? ""] { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: req) }
+            if case let req?? = required[key(prs[k])] { prs[k].ci = ciOf(prs[k].statusCheckRollup ?? [], required: req) }
         }
         return prs
     }
@@ -323,18 +458,25 @@ final class Queue {
     func add(_ raw: String, check: Bool = true) async {
         let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty, !entries.contains(where: { $0.url == url }) else { return }
-        guard repoOf(url)?.lowercased() == repo.lowercased() else { notify("Not a \(repo) PR: \(url)"); return }
+        guard let repo = repoOf(url) else { notify(Note(kind: .problem, text: "Not a PR link: \(url)")); return }
         dismissed.remove(url)   // added by hand: auto-add may track it again
         do {
             let i = try await view(url)
             entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)"))
+            if !hasRepo(repo) { repos.append(repo) }   // so Add PRs lists your PRs there too
             if check { await tick() }
-        } catch { notify("Can't add \(url): \(error.localizedDescription)") }
+        } catch { notify(Note(kind: .problem, text: "Can't add \(url): \(error.localizedDescription)")) }
     }
 
-    func move(_ e: Entry, _ by: Int) { entries = moved(entries, e.url, by); Task { await tick() } }
+    func move(_ url: String, onto e: Entry) { entries = moved(entries, url, onto: e.url); Task { await tick() } }
 
     func remove(_ e: Entry) { entries.removeAll { $0.url == e.url } }
+
+    // Flips one PR between squash and merge commit. Back to the default stores nil, so it follows later changes.
+    func toggleMergeMethod(_ e: Entry) {
+        let next: MergeMethod = (e.mergeMethod ?? mergeMethod) == .squash ? .merge : .squash
+        set(e.url) { $0.mergeMethod = next == mergeMethod ? nil : next }
+    }
 
     private func set(_ url: String, _ f: (inout Entry) -> Void) {
         if let k = entries.firstIndex(where: { $0.url == url }) { f(&entries[k]) }
@@ -376,7 +518,7 @@ final class Queue {
         let stuck = why.hasPrefix("blocked: unknown")
         let prev = entries.first(where: { $0.url == e.url })
         if stuck, prev?.status == why, prev?.stuckNotified != true {
-            notify("Approved and CI passed, but merge is blocked: \(e.title)")
+            tell(.blocked, "Approved and CI passed, but merge is blocked: \(e.title)", e.url)
             set(e.url) { $0.stuckNotified = true }
         }
         set(e.url) { $0.status = why; if !stuck { $0.stuckNotified = nil } }
@@ -402,11 +544,11 @@ final class Queue {
             guard let i = fetched[e.url] else { continue }
             infos[e.url] = i
             // The target branch can change on GitHub, so take it fresh every check.
-            let required = await requiredChecks(repoOf(e.url) ?? repo, i.baseRefName)
+            let required = await requiredChecks(e.repo, i.baseRefName)
             let ci = required.map { i.ci(required: $0) } ?? "unknown"
-            if required == nil { unknownCI.insert(i.baseRefName) }
+            if required == nil { unknownCI.insert("\(e.repo.lowercased())|\(i.baseRefName)") }
             // nil = first check after adding; don't announce an approval that was already there.
-            if let old = e.review, old != "APPROVED", i.reviewDecision == "APPROVED" { notify("Approved: \(e.title)") }
+            if let old = e.review, old != "APPROVED", i.reviewDecision == "APPROVED" { tell(.approved, "Approved: \(e.title)", e.url) }
             let runs = latestRuns(i.statusCheckRollup)
             let iso = ISO8601DateFormatter()
             set(e.url) {
@@ -421,10 +563,10 @@ final class Queue {
         }
         lastChecked = Date(); onChange()
         guard running else { return }
-        for (base, group) in Dictionary(grouping: entries.filter { !$0.paused }, by: \.base) {
+        for (key, group) in Dictionary(grouping: entries.filter { !$0.paused }, by: \.branchKey) {
             // Without the required checks we can't tell pass from fail: don't update, merge or pause here.
-            if unknownCI.contains(base) {
-                for e in group { set(e.url) { $0.status = "error: couldn't read required checks for \(base)" } }
+            if unknownCI.contains(key) {
+                for e in group { set(e.url) { $0.status = "error: couldn't read required checks for \(e.base)" } }
                 continue
             }
             // Merged or paused (closed, draft, conflict, failed check, changes requested): every PR, not just the one picked.
@@ -433,19 +575,19 @@ final class Queue {
                 guard let i = infos[e.url] else { set(e.url) { $0.status = "error: gh pr view failed" }; continue }
                 switch decide(i, ci: e.ci ?? "unknown") {
                 case .done: recordMerge(e, byApp: false)
-                case .pause(let why): set(e.url) { $0.paused = true; $0.status = why }; notify("Paused \(e.title): \(why)")
+                case .pause(let why): set(e.url) { $0.paused = true; $0.status = why }; tell(.paused, "Paused \(e.title): \(why)", e.url)
                 case let a: live.append((e, i, a))
                 }
             }
             let k = pick(live.map { ($0.a, ["APPROVED", ""].contains($0.e.review ?? "?"), $0.e.ci ?? "none") },
-                         keepOrder: keepOrder)
+                         keepOrder: keepOrder.contains(key))
             for (n, x) in live.enumerated() where n != k {
                 if case .wait(let why) = x.a { setWait(x.e, why) } else { set(x.e.url) { $0.status = "queued" } }
             }
             guard let k else { continue }
             let (e, i, a) = live[k]
             // Earlier gh calls in this check took seconds; you may have removed this PR or turned Running off.
-            guard running, let now = entries.first(where: { $0.url == e.url }), !now.paused, now.base == e.base else { continue }
+            guard running, let now = entries.first(where: { $0.url == e.url }), !now.paused, now.branchKey == key else { continue }
             do {
                 switch a {
                 case .update:
@@ -453,7 +595,8 @@ final class Queue {
                     set(e.url) { $0.status = "updating: waiting for CI on the updated branch" }
                 case .merge:
                     // --match-head-commit: refuse if someone pushed since we looked.
-                    _ = try await gh(["pr", "merge", e.url, "--squash", "--match-head-commit", i.headRefOid])
+                    let how = now.mergeMethod ?? mergeMethod   // now: you may have changed it during this check
+                    _ = try await gh(["pr", "merge", e.url, "--\(how.rawValue)", "--match-head-commit", i.headRefOid])
                     recordMerge(e, byApp: true)
                 case .wait(let why):
                     setWait(e, why)
@@ -469,369 +612,180 @@ final class Queue {
 
 // MARK: - UI
 
-// Menu row that highlights and shows its buttons only while the mouse is over it.
-final class HoverRow: NSView {
-    private let buttons: NSStackView
-    private let highlight = NSBox()
-
-    init(label: NSView, buttons: [NSView]) {
-        self.buttons = NSStackView(views: buttons)
-        super.init(frame: NSRect(x: 0, y: 0, width: 470, height: 30))
-        highlight.boxType = .custom; highlight.borderWidth = 0; highlight.cornerRadius = 5
-        highlight.fillColor = .quaternaryLabelColor; highlight.isHidden = true
-        self.buttons.spacing = 10; self.buttons.isHidden = true
-        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [label, self.buttons])   // hidden buttons leave the layout; the title takes the space
-        for v in [highlight, row] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
-        NSLayoutConstraint.activate([
-            highlight.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
-            highlight.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
-            highlight.topAnchor.constraint(equalTo: topAnchor, constant: 1),
-            highlight.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                       owner: self))
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func mouseEntered(with event: NSEvent) { setHover(true) }
-    override func mouseExited(with event: NSEvent) { setHover(false) }
-    private func setHover(_ on: Bool) { highlight.isHidden = !on; buttons.isHidden = !on }
+// Borderless panels can't take keys by default; this one needs them for ⌘R, ⌘, and Esc.
+final class QueuePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
 }
 
+// Owns the menu bar icon, the panel under it, the Settings window and updates.
+// ObservableObject: the panel's SwiftUI view redraws whenever the queue changes.
 @MainActor
-final class MenuController: NSObject, NSMenuDelegate {
-    let q = Queue()
+final class MenuController: NSObject, ObservableObject {
+    // With PRQUEUE_DIR, settings go to their own store too, so a test run can't change your real ones.
+    let q = Queue(defaults: ProcessInfo.processInfo.environment["PRQUEUE_DIR"] == nil ? .standard
+                  : UserDefaults(suiteName: "local.prqueue.scratch")!)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var panel: QueuePanel!
 
     override init() {
         super.init()
-        item.menu = NSMenu()
-        item.menu!.delegate = self
+        item.button?.target = self
+        item.button?.action = #selector(togglePanel)
+        panel = makePanel()
         q.start()
+        // First run, or `open -a "PR Queue" --args --settings`.
+        if q.repos.isEmpty || CommandLine.arguments.contains("--settings") { DispatchQueue.main.async { self.openSetup() } }
+        if CommandLine.arguments.contains("--paused") { q.running = false }   // look, don't touch
+        // `--panel`: open the panel at launch (for screenshots and testing).
+        if CommandLine.arguments.contains("--panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.showPanel() } }
+        // Once a day, plus shortly after launch (after the first check, which also needs gh).
+        Timer.scheduledTimer(withTimeInterval: 86400, repeats: true) { _ in Task { @MainActor in await self.checkForUpdate() } }
+        Task { try? await Task.sleep(for: .seconds(10)); await checkForUpdate() }
         q.onChange = { [weak self] in
             guard let self else { return }
+            objectWillChange.send()
             refreshIcon()
-            // Results land while you look, submenus included: render() edits menus in place.
-            // Async: a row button's click may be what changed things, and its view gets replaced.
-            if menuOpen { DispatchQueue.main.async { self.render() } }
+            if panel.isVisible { DispatchQueue.main.async { self.placePanel() } }   // after SwiftUI lays out the new content
         }
         refreshIcon()
     }
 
     func refreshIcon() {
-        let symbol = q.entries.contains(where: \.paused) ? "exclamationmark.triangle" : "arrow.triangle.merge"
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "PR Queue")
+        let alert = q.ghProblem != nil || q.entries.contains(where: \.paused)
+        item.button?.image = NSImage(systemSymbolName: alert ? "exclamationmark.triangle" : "arrow.triangle.merge",
+                                     accessibilityDescription: "PR Queue")
         item.button?.title = q.entries.isEmpty ? "" : " \(q.entries.count)"
         item.button?.imagePosition = .imageLeading
     }
 
-    // Rebuilt every time it opens, so it always shows current state.
-    // Opening the menu starts a check; it doesn't wait for it.
-    private var menuOpen = false
-    func menuWillOpen(_ menu: NSMenu) {
-        menuOpen = true
-        Task { await q.tick() }
-    }
-    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
-    func menuNeedsUpdate(_ menu: NSMenu) { render() }
+    // MARK: Panel
 
-    // Items that own a submenu are created once and kept, so an open submenu stays open while its
-    // contents change. Everything else is rebuilt each render.
-    private var stableItems: [String: NSMenuItem] = [:]
-    private func stable(_ key: String, _ title: String) -> NSMenuItem {
-        let it = stableItems[key] ?? {
-            let n = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            n.submenu = NSMenu()
-            stableItems[key] = n
-            return n
-        }()
-        if it.title != title { it.title = title }
-        return it
-    }
-
-    // Makes menu.items equal want, leaving items already in place untouched.
-    private func sync(_ menu: NSMenu, _ want: [NSMenuItem]) {
-        for (i, it) in want.enumerated() {
-            if i < menu.items.count, menu.items[i] === it { continue }
-            it.menu?.removeItem(it)
-            if i < menu.items.count { menu.removeItem(at: i) }
-            menu.insertItem(it, at: i)
+    private func makePanel() -> QueuePanel {
+        let p = QueuePanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+                           styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        p.isFloatingPanel = true; p.level = .popUpMenu
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.contentView = NSHostingView(rootView: PanelView(c: self))
+        // Clicking anywhere else takes key focus away: close, like a menu.
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: p, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hidePanel() }
         }
-        while menu.items.count > want.count { menu.removeItem(at: menu.items.count - 1) }
+        return p
     }
 
-    private func render() {
-        guard let menu = item.menu else { return }
-        var want = [action("Add PR URL from clipboard", #selector(addFromClipboard)), addPRsItem(), .separator()]
-        if q.entries.isEmpty { want.append(NSMenuItem(title: "Queue empty", action: nil, keyEquivalent: "")) }
-        for (base, items) in Dictionary(grouping: q.entries, by: \.base).sorted(by: { $0.key < $1.key }) {
-            want.append(.sectionHeader(title: base))
-            for e in items {
-                let row = NSMenuItem()
-                row.view = rowView(e, up: items.first?.url != e.url, down: items.last?.url != e.url)
-                want.append(row)
-            }
-        }
-        let today = q.merged.filter { Calendar.current.isDateInToday($0.at) }
-        if !today.isEmpty {
-            want.append(.separator())
-            let m = stable("merged", "Merged today (\(today.count))")
-            m.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(paletteColors: [.systemGreen]))
-            let hm = DateFormatter(); hm.timeStyle = .short
-            sync(m.submenu!, today.reversed().map { r in
-                let it = action("\(short(r.title))  — \(hm.string(from: r.at))\(r.byApp ? "" : ", on GitHub")", #selector(openURL(_:)), r.url)
-                it.toolTip = "\(r.title)\nInto \(r.base). \(r.byApp ? "Merged by PR Queue." : "Merged on GitHub while queued.")"
-                return it
-            })
-            want.append(m)
-        }
-        want.append(.separator())
+    @objc func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
 
-        // Grey status line: who gh acts as, and when GitHub was last checked.
-        let ago = q.lastChecked.map { Date().timeIntervalSince($0) < 5 ? "just now"
-            : RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "not yet"
-        want.append(greyLine("\(q.login ?? "gh") · checked \(ago)\(q.running ? "" : " · paused")"))
-
-        // Everything else lives under Settings, so the main menu is just PRs.
-        let settings = stable("settings", "Settings")
-        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        var sub: [NSMenuItem] = []
-        let refresh = action("Refresh", #selector(checkNow)); refresh.keyEquivalent = "r"
-        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        sub += [refresh, .separator()]
-        let run = action("Running", #selector(toggle)); run.state = q.running ? .on : .off
-        run.toolTip = "Off: keep checking and showing status, but don't update or merge anything."
-        let order = action("Keep order", #selector(toggleOrder)); order.state = q.keepOrder ? .on : .off
-        order.toolTip = "On: merge PRs in list order. Off: merge whichever approved PR is ready first."
-        let auto = action("Auto-add my approved PRs", #selector(toggleAutoAdd)); auto.state = q.autoAdd ? .on : .off
-        auto.toolTip = "Adds your open, approved, non-draft PRs in the repo. A PR you remove by hand isn't added again."
-        sub += [run, order, auto]
-        if Bundle.main.bundleIdentifier != nil {
-            let login = action("Start at login", #selector(toggleLogin))
-            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            sub.append(login)
-        }
-        let repoItem = action("Repo: \(q.repo)", #selector(setRepo))
-        repoItem.toolTip = "To change: copy owner/repo or any URL in the repo, then click."
-        sub += [.separator(), repoItem, .separator()]
-        let about = action("About PR Queue", #selector(showAbout))
-        about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
-        let quit = action("Quit PR Queue", #selector(quit)); quit.keyEquivalent = "q"
-        sub += [about, quit]
-        sync(settings.submenu!, sub)
-        want.append(settings)
-        sync(menu, want)
+    func showPanel() {
+        objectWillChange.send()
+        placePanel()
+        panel.makeKeyAndOrderFront(nil)
+        item.button?.highlight(true)
+        Task { await q.tick() }   // opening starts a check; it doesn't wait for it
     }
 
-    // Drops the "ENG-123(fix): " prefix. max: cut plain menu items, which would otherwise widen the menu;
-    // queue rows pass nil and let the row cut the title at its edge.
-    private func short(_ title: String, max: Int? = 60) -> String {
-        let t = title.replacingOccurrences(of: #"^(#\d+) [A-Z]+-\d+\([a-z]+\): "#, with: "$1 ", options: .regularExpression)
-        guard let max, t.count > max else { return t }
-        return t.prefix(max - 1) + "…"
+    func hidePanel() {
+        panel.orderOut(nil)
+        item.button?.highlight(false)
     }
 
-    // "Add PRs ▸": my open PRs. Anyone else's PR goes in by link.
-    private func addPRsItem() -> NSMenuItem {
-        let add = stable("add", "Add PRs")
-        sync(add.submenu!, prItems(q.mine))
-        return add
+    // Right under the icon, the content's own height, kept on screen.
+    private func placePanel() {
+        guard let button = item.button, let bw = button.window, let view = panel.contentView else { return }
+        let size = view.fittingSize
+        let icon = bw.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = (bw.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        let x = min(max(icon.midX - size.width / 2, screen.minX + 8), screen.maxX - size.width - 8)
+        panel.setFrame(NSRect(x: x, y: icon.minY - 6 - size.height, width: size.width, height: size.height), display: true)
     }
 
-    // Queued PRs are ticked and can't be added again. One PR per click, on purpose: no bulk add.
-    private func prItems(_ prs: [PRRef]) -> [NSMenuItem] {
-        let queued = Set(q.entries.map(\.url))
-        if prs.isEmpty { return [NSMenuItem(title: q.browseLoaded ? "None" : "Loading…", action: nil, keyEquivalent: "")] }
-        // Hover rows, not plain items, so each can carry a copy button. Click the title to add.
-        return prs.map { pr in
-            let title = NSMutableAttributedString(attributedString: indicators(review: pr.reviewDecision ?? "", ci: pr.ci))
-            let added = queued.contains(pr.url)
-            title.append(NSAttributedString(string: (added ? " ✓ " : " ") + short("#\(pr.number) \(pr.title)", max: nil)
-                                            + (pr.isDraft ? "  (draft)" : "")))
-            let m = NSMenuItem()
-            m.view = HoverRow(label: rowLabel(title, pr.url, tip: pr.title + (added ? "\nQueued" : "\nClick to add"),
-                                              click: added ? nil : #selector(addLabel(_:))),
-                              buttons: [rowButton("doc.on.doc", .copy, "Copy PR number", pr.url)])
-            return m
-        }
+    // MARK: Actions (the panel calls these)
+
+    func open(_ url: String) {
+        hidePanel()
+        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
     }
 
-    // A PR row with inline buttons. Clicks on controls inside a row view don't close the menu,
-    // unlike plain menu items, so you can reorder several times in one go.
-    private enum Op: Int { case up, down, remove, copy }
-
-    private func rowView(_ e: Entry, up: Bool, down: Bool) -> NSView {
-        let label = rowLabel(rowTitle(e), e.url, tip: hoverText(e), click: #selector(openLabel(_:)))
-        var buttons: [NSView] = [rowButton("doc.on.doc", .copy, "Copy PR number", e.url)]
-        if up || down {
-            buttons += [rowButton("chevron.up", .up, "Move up", e.url, up), rowButton("chevron.down", .down, "Move down", e.url, down)]
-        }
-        buttons.append(rowButton("xmark", .remove, "Remove from queue", e.url))
-        return HoverRow(label: label, buttons: buttons)
-    }
-
-    // One line, cut with "…". Styled text carries its own wrapping, so set it on the text too.
-    private func rowLabel(_ text: NSAttributedString, _ url: String, tip: String, click: Selector?) -> NSTextField {
-        let title = NSMutableAttributedString(attributedString: text)
-        let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail
-        title.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: title.length))
-        let label = NSTextField(labelWithAttributedString: title)
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
-        label.usesSingleLineMode = true
-        label.cell?.wraps = false
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        label.toolTip = tip
-        label.identifier = .init(url)
-        if let click { label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: click)) }
-        return label
-    }
-
-    private func rowButton(_ symbol: String, _ op: Op, _ tip: String, _ url: String, _ on: Bool = true) -> NSButton {
-        let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!,
-                         target: self, action: #selector(rowButton(_:)))
-        b.isBordered = false; b.toolTip = tip; b.tag = op.rawValue; b.isEnabled = on
-        b.identifier = .init(url)
-        return b
-    }
-
-    // Title, status, who approved, how long CI has run, and which checks failed.
-    private func hoverText(_ e: Entry) -> String {
-        var lines = [e.title, e.status]
-        if let a = e.approvers, !a.isEmpty { lines.append("Approved by \(a.joined(separator: ", "))") }
-        else { lines.append("Review: \(Self.reviewText[e.review ?? "?"] ?? "unknown")") }
-        switch e.ci {
-        case "pending":
-            let mins = e.ciSince.map { " for \(Int(Date().timeIntervalSince($0) / 60)) min" } ?? ""
-            lines.append("CI: running\(mins)")
-        case "pass": lines.append("CI: required checks passed")
-        case "fail": lines.append("CI: a required check failed")
-        default: lines.append("CI: unknown")
-        }
-        if let f = e.failedChecks, !f.isEmpty { lines.append("Failed: \(f.joined(separator: ", "))") }
-        lines.append("Click to open in browser")
-        return lines.joined(separator: "\n")
-    }
-
-    @objc func rowButton(_ b: NSButton) {
-        guard let url = b.identifier?.rawValue else { return }
-        if Op(rawValue: b.tag) == .copy {   // Add PRs rows too, so not only queued PRs
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(URL(string: url)?.lastPathComponent ?? "", forType: .string)
-            return
-        }
-        guard let e = q.entries.first(where: { $0.url == url }) else { return }
-        switch Op(rawValue: b.tag) {
-        case .up: q.move(e, -1)
-        case .down: q.move(e, 1)
-        case .remove: q.dismiss(e)
-        case .copy, nil: break
-        }
-    }
-
-    @objc func addLabel(_ g: NSClickGestureRecognizer) {
-        if let u = g.view?.identifier?.rawValue { item.menu?.cancelTracking(); Task { await q.add(u) } }
-    }
-
-    @objc func openLabel(_ g: NSClickGestureRecognizer) {
-        if let u = g.view?.identifier?.rawValue, let url = URL(string: u) {
-            item.menu?.cancelTracking()
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    // Approval dot + CI mark, the same in queue rows and the Add PRs lists.
-    private func indicators(review: String?, ci: String?) -> NSAttributedString {
-        let out = NSMutableAttributedString()
-        out.append(NSAttributedString(string: "●", attributes: [.foregroundColor: Self.reviewColor[review ?? "?"] ?? .tertiaryLabelColor]))
-        out.append(NSAttributedString(string: " "))
-        if ci == "pending" {
-            // A clock, not "…", which reads like a cut-off title.
-            let img = NSImage(systemSymbolName: "clock", accessibilityDescription: "CI running")!
-                .withSymbolConfiguration(.init(pointSize: NSFont.systemFontSize, weight: .bold)
-                    .applying(.init(paletteColors: [.systemYellow])))!
-            let clock = NSTextAttachment(); clock.image = img
-            clock.bounds = NSRect(x: 0, y: -2, width: img.size.width, height: img.size.height)
-            out.append(NSAttributedString(attachment: clock))
-        } else {
-            let (mark, color) = Self.ciMark[ci ?? "?"] ?? ("–", .tertiaryLabelColor)
-            out.append(NSAttributedString(string: mark, attributes: [.foregroundColor: color, .font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]))
-        }
-        return out
-    }
-
-    private func rowTitle(_ e: Entry) -> NSAttributedString {
-        let t = short(e.title, max: nil)
-        // ⚠ only when a person has to look: the dot, CI mark and ⏸ cover everything else. Reason is in the hover text.
-        let needsLook = ["conflict", "draft", "closed", "error", "blocked: unknown"].contains { e.status.hasPrefix($0) }
-        let out = NSMutableAttributedString()
-        out.append(indicators(review: e.review, ci: e.ci))
-        out.append(NSAttributedString(string: " "))
-        // ⚠ before the title, so a long title can't push it out of view.
-        if needsLook { out.append(NSAttributedString(string: "⚠ ", attributes: [.foregroundColor: NSColor.systemYellow])) }
-        out.append(NSAttributedString(string: (e.paused ? "⏸ " : "") + t))
-        return out
-    }
-
-    // Dot = approval. Grey = not fetched yet.
-    static let reviewColor: [String: NSColor] = [
-        "APPROVED": .systemGreen, "CHANGES_REQUESTED": .systemRed, "REVIEW_REQUIRED": .systemYellow, "": .systemGreen]
-    // Required CI: ✓ passed, ✗ failed, clock running, – none / not fetched yet.
-    static let ciMark: [String: (String, NSColor)] = [
-        "pass": ("✓", .systemGreen), "fail": ("✗", .systemRed)]
-    static let reviewText = ["APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
-                             "REVIEW_REQUIRED": "review required", "": "no review required"]
-
-    private func action(_ title: String, _ sel: Selector, _ url: String? = nil) -> NSMenuItem {
-        let m = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-        m.target = self; m.representedObject = url
-        return m
-    }
-
-
-    @objc func addFromClipboard() {
+    func addFromClipboard() {
         guard let s = NSPasteboard.general.string(forType: .string) else { return }
         Task { await q.add(s) }
     }
-    @objc func toggle() { q.running.toggle(); if q.running { checkNow() } }
-    // Accepts "Owner/repo" or any github.com URL inside the repo.
-    @objc func setRepo() {
-        guard let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return }
-        let r = raw.contains("github.com") ? repoOf(raw) : raw
-        guard let r, r.split(separator: "/").count == 2, !r.contains(" ") else { postNotification("Clipboard isn't owner/repo: \(raw)"); return }
-        q.repo = r
-        Task { await q.tick() }
+
+    func copyNumber(_ url: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(URL(string: url)?.lastPathComponent ?? "", forType: .string)
     }
 
-    @objc func toggleOrder() { q.keepOrder.toggle(); checkNow() }
+    // A click on a notification or one of its buttons.
+    func noteAction(_ action: String, _ url: String) {
+        if action != "remove" { open(url); return }
+        if let e = q.entries.first(where: { $0.url == url }) { q.dismiss(e) }
+    }
+
     @objc func checkNow() { Task { await q.tick() } }
-    @objc func quit() { NSApp.terminate(nil) }
-    @objc func toggleAutoAdd() { q.autoAdd.toggle(); if q.autoAdd { checkNow() } }
-    @objc func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch { postNotification("Couldn't change Start at login: \(error.localizedDescription)") }
-    }
-    @objc func openURL(_ s: NSMenuItem) {
-        if let u = s.representedObject as? String, let url = URL(string: u) { NSWorkspace.shared.open(url) }
+    func quit() { NSApp.terminate(nil) }
+
+    // A new window each time, so it shows current settings.
+    private var setupWindow: NSWindow?
+    @objc func openSetup() {
+        hidePanel()
+        setupWindow?.close()
+        let m = SettingsModel(q) { [weak self] in self?.checkUpdatesNow() }
+        let host = NSHostingController(rootView: SettingsView(m: m))
+        host.sizingOptions = [.minSize]   // SwiftUI sets the smallest size only, so the window can grow
+        let w = NSWindow(contentViewController: host)
+        w.title = "PR Queue Settings"; w.isReleasedWhenClosed = false
+        w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        w.titlebarAppearsTransparent = true; w.titleVisibility = .hidden
+        w.isOpaque = false; w.backgroundColor = .clear   // let the blur show what's behind
+        w.toolbar = NSToolbar(); w.toolbarStyle = .unified   // empty: places the window buttons like other apps
+        setupWindow = w
+        NSApp.activate(ignoringOtherApps: true)   // a menu bar app must come forward for its window to show
+        w.makeKeyAndOrderFront(nil)
+        // After showing: SwiftUI shrinks a new window to its smallest size. Reopen where you last left it.
+        if !w.setFrameUsingName("Settings") { w.setContentSize(NSSize(width: 780, height: 560)); w.center() }
+        w.setFrameAutosaveName("Settings")
     }
 
-    private func greyLine(_ text: String) -> NSMenuItem {
-        let m = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        m.attributedTitle = NSAttributedString(string: text, attributes: [
-            .foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize)])
-        return m
+    // MARK: Updates
+
+    // Newest prqueue-v* release in the repo named by PRQReleasesRepo in Info.plist. Read through gh, so a
+    // private repo works too.
+    @Published private(set) var update: (version: String, page: String)?
+    @Published private(set) var updating = false
+
+    private func checkForUpdate(tellIfNone: Bool = false) async {
+        let info = Bundle.main.infoDictionary ?? [:]
+        guard let repo = info["PRQReleasesRepo"] as? String, let mine = info["CFBundleShortVersionString"] as? String,
+              let d = try? await q.gh(["api", "repos/\(repo)/releases", "-q",
+                  #"[.[] | select((.tag_name | startswith("prqueue-v")) and (.draft | not) and (.prerelease | not))][0] | "\(.tag_name)\t\(.html_url)""#])
+        else { if tellIfNone { postNotification("Couldn't check for updates.") }; return }
+        let f = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t")
+        guard f.count == 2 else { return }
+        let latest = String(f[0].dropFirst("prqueue-v".count))
+        update = isNewer(latest, than: mine) ? (latest, String(f[1])) : nil
+        if update == nil, tellIfNone { postNotification("PR Queue \(mine) is the latest version.") }
     }
-    @objc func showAbout() {
-        NSApp.activate(ignoringOtherApps: true)   // a menu bar app must come forward for the panel to show
-        NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(
-            string: "Keeps queued PRs up to date and merges them.\nUses the gh CLI and your gh login.")])
+    func checkUpdatesNow() { Task { await checkForUpdate(tellIfNone: true) } }
+
+    // Homebrew installs: upgrade in place and relaunch. Otherwise (or if brew fails): open the release page.
+    func installUpdate() {
+        guard let u = update, !updating else { return }
+        updating = true
+        Task {
+            defer { updating = false }
+            do {
+                _ = try await runCLI(["brew", "upgrade", "--cask", "prqueue"], timeout: 600)
+                // A child shell reopens the app after this copy quits (the one-copy guard would stop it sooner).
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+                try p.run()
+                NSApp.terminate(nil)
+            } catch {
+                postNotification("Couldn't update with Homebrew; opening the release page. \(error.localizedDescription.prefix(120))")
+                if let url = URL(string: u.page) { NSWorkspace.shared.open(url) }
+            }
+        }
     }
 }

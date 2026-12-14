@@ -4,5 +4,5 @@ Small macOS menu bar apps. Each folder is its own Swift package with its own REA
 
 | App | What it does |
 | --- | --- |
-| [prqueue](prqueue/) | Queues your GitHub PRs, keeps them up to date and merges them when approved and CI passes |
+| [prqueue](prqueue/) | Queues your GitHub PRs across repos, keeps them up to date and merges them when approved and CI passes. `brew install --cask prqueue` after tapping this repo (see its README) |
 | [oncall-critical](oncall-critical/) | Lists your Linear tickets labelled Critical and opens a Claude session for one |

@@ -1,60 +1,88 @@
 # PR Queue
 
 A macOS menu bar app that merges your GitHub PRs for you. Queue PRs, and it keeps each one up to date with its
-target branch, waits for CI and approval, and squash-merges it, one PR per branch at a time.
+target branch, waits for CI and approval, and merges it (squash by default), one PR per branch at a time.
 
 It uses the `gh` CLI and your existing `gh` login, so every update and merge is done as you.
 
 ## Install
 
-Needs macOS 14+, the Xcode Command Line Tools (`xcode-select --install`), and `gh` logged in (`gh auth login`).
+Needs macOS 14+ on Apple Silicon and Homebrew.
 
 ```sh
-git clone git@github.com:neeraz-dt/dt-utils.git && cd dt-utils/prqueue
+brew tap neeraz-dt/dt-utils https://github.com/neeraz-dt/dt-utils
+brew install --cask prqueue          # also installs gh
+open -a "PR Queue"
+```
+
+The app isn't notarized by Apple; the cask clears the download flag so macOS opens it anyway.
+
+**Settings** opens on first run. Check three panes:
+1. **Account** (top of the sidebar): shows the `gh` login, or the command to run if `gh` is missing or logged out.
+2. **Repos**: switch on the repos whose PRs you want listed. It suggests the ones you've opened PRs in lately.
+3. **Notifications**: click **Allow**.
+
+Reopen it from the menu: **Settings…** (⌘,), or `open -a "PR Queue" --args --settings` (add a pane name, such as
+`merging`, to open that pane).
+
+**Updates**: the app checks once a day. When there's a new version, **Update to x.y** appears at the top of the
+menu; click it to upgrade through Homebrew and relaunch.
+
+**From source** (Intel Macs, or to hack on it): needs the Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/neeraz-dt/dt-utils.git && cd dt-utils/prqueue
 scripts/make-app.sh                  # builds PR Queue.app and installs it to ~/Applications
 open ~/Applications/"PR Queue.app"
 ```
 
-First run:
-1. Click **Allow** when macOS asks about notifications.
-2. Menu bar icon → **Settings → Start at login**.
-
-No password is needed: everything stays in your home folder.
-
 ## Use it
 
-Click the merge-arrows icon in the menu bar. The number next to it is how many PRs are queued; it turns into ⚠
-when a queued PR is paused.
+Click the merge-arrows icon in the menu bar to open the panel; click it again, press Esc, or click elsewhere to
+close it. The number next to the icon is how many PRs are queued; the icon turns into ⚠ when a queued PR is paused or
+`gh` stops working.
+
+**At the top**: who `gh` acts as and when it last checked, then **Refresh** (⌘R), **Settings** (⌘,) and **Quit** (⌘Q).
+Banners appear under it when something needs you:
+
+| Banner | Means |
+| --- | --- |
+| gh is logged out / gh isn't installed | Every `gh` call fails, so nothing updates or merges. Run the command it shows, then **Check again** |
+| Finish setup | No repos picked yet |
+| Paused | Running is off (Settings → General). **Resume** turns it back on |
+| PR Queue x.y is available | **Update** upgrades through Homebrew and relaunches |
 
 **Add PRs**
-- **Add PR URL from clipboard**: copy a PR link, then click.
-- **Add PRs ▸**: your open PRs. Click one to add it; hover for **⧉** to copy its number. PRs already queued are ticked. Add anyone else's PR by
-  its link.
+- **Paste PR link**: copy a PR link, then click. Or drag a link from the browser onto the panel. A link from a repo
+  that isn't in your list adds that repo too.
+- **Your PRs**: your open PRs in your repos, by repo. Click **+** to queue one; queued ones show a green tick.
 
-**The queue** is grouped by target branch (`main-v4`, `preprod-v4`, …). Each row shows:
+**The queue** is grouped by repo, then target branch (`tesseract › preprod-v4`). A list icon next to the branch means
+Keep order is on for it. Each row shows:
 
 | Mark | Meaning |
 | --- | --- |
-| ● green / yellow / red / grey | Approved (or no review needed) / waiting for review / changes requested / not checked yet |
-| ✓ / ✗ / 🕒 / – | Required CI passed / failed / running / unknown |
+| ✓ / ✗ / 🕒 / dashed circle | Required CI passed / failed / running / unknown |
+| Small dot on it: green / yellow / red / grey | Approved (or no review needed) / waiting for review / changes requested / not checked yet |
 | ⚠ | Needs a look: conflict, draft, closed, error, or blocked for a reason the app can't see |
 | ⏸ | Paused: the app won't act on it until the reason goes away |
 
-- Hover a row for details: status, who approved, how long CI has run, which checks failed.
-- Click the title to open the PR.
-- Hover shows **⧉** to copy the PR number, **↑ ↓** to reorder within a branch and **✕** to remove.
+- The second line: PR number, status, how long CI has run, who approved. Hover for failed checks.
+- Click a row to open the PR.
+- **Squash / Merge** on the right is how this PR merges; click to switch it for this PR. It's colored when it
+  differs from the default (Settings → Merging).
+- Drag a row onto another row of the same branch to take its place.
+- Hover shows **⧉** to copy the PR number and **✕** to remove.
 
-**Merged today ▸** lists what was merged while queued, with the time.
-
-At the bottom: who `gh` acts as and when it last checked, then **Settings ▸**, which also holds **Refresh** (⌘R),
-**About** and **Quit** (⌘Q).
+**Merged today** (at the bottom) lists what was merged while queued, with the time.
 
 ## How it merges
 
 Every 60 seconds while anything is queued (or Auto-add is on), and whenever you open the menu, it checks every
-queued PR on GitHub at once. Then, for each target branch, it acts on at most one PR:
+queued PR on GitHub at once. Then, for each target branch, it acts on at most one PR. (Same-named branches in two repos are separate: `main` in
+repo A and `main` in repo B each get one.)
 
-1. A PR that can merge now is squash-merged.
+1. A PR that can merge now is merged, with its own method or the default.
 2. Otherwise, if an approved PR is already running CI after an update, it waits for it.
 3. Otherwise, it updates the next approved PR whose required CI isn't failing.
 
@@ -72,18 +100,24 @@ checked again.
 
 ## Settings
 
-| Setting | What it does |
-| --- | --- |
-| Running | Off: keeps checking and showing status, but doesn't update or merge |
-| Keep order | On: merges strictly in list order. Off (default): whichever approved PR is ready first |
-| Auto-add my approved PRs | Adds your open, approved, non-draft PRs. A PR you remove with ✕ isn't added again |
-| Start at login | Starts the app when you log in |
-| Repo | The one repo the app works on (default `DrivetrainAi/tesseract`). Copy `owner/repo` or any URL in the repo, then click |
+| Pane | Setting | What it does |
+| --- | --- | --- |
+| General | Running | Off: keeps checking and showing status, but doesn't update or merge |
+| General | Auto-add my approved PRs | Adds your open, approved, non-draft PRs. A PR you remove with ✕ isn't added again |
+| General | Start at login | Starts the app when you log in |
+| Merging | Default merge method | Squash (default) or Merge commit. Change one PR from its row in the menu |
+| Merging | Keep order | Per target branch. On: merges strictly in list order. Off (default): whichever approved PR is ready first. Lists branches with PRs queued |
+| Repos | Repos | The repos Add PRs lists |
+| About | Check for Updates | Checks now instead of waiting for the daily check |
 
 ## Notifications
 
 You get one when a queued PR is approved, merged, or paused, and when a PR is approved with CI passed but GitHub
-still blocks the merge (sent after two checks in a row, since this shows briefly right after another merge).
+still blocks the merge (sent after two checks in a row, since this shows briefly right after another merge), and
+when auto-add queues one of your PRs. Switch each kind on or off in Settings → Notifications.
+
+Click a notification to open its PR. Hover it for **Open PR** and **Remove from queue** (removed PRs aren't
+auto-added again).
 
 ## Troubleshooting
 
@@ -93,6 +127,8 @@ still blocks the merge (sent after two checks in a row, since this shows briefly
 | ⚠ "blocked" while approved and CI passed | Open the PR. Common causes: the approval must cover the latest push (the app's update counts as a push), or an unresolved conversation |
 | CI shows – and "couldn't read required checks" | GitHub didn't answer; the app won't act on that branch until it does. Usually clears on the next check |
 | ⚠ "gh timed out" | A `gh` call took over 2 minutes and was stopped. Check `gh auth status` and your network |
+| A repo's PRs missing from Add PRs | `gh` can't read that repo (no access, or renamed). Run `gh pr list -R owner/repo` to see why |
+| "Couldn't update with Homebrew" | Installed from source, not the cask: rebuild with `scripts/make-app.sh`, or switch to the cask |
 | App doesn't start after a rebuild | Run `open ~/Applications/"PR Queue.app"` again |
 
 ## Data
@@ -103,7 +139,7 @@ never overwritten.
 
 ## Uninstall
 
-Quit from the menu, turn off Start at login, then:
+Quit from the menu, turn off Start at login, then `brew uninstall --zap --cask prqueue`. From source:
 
 ```sh
 rm -rf ~/Applications/"PR Queue.app" ~/Library/Application\ Support/PRQueue
@@ -120,7 +156,9 @@ defaults delete local.prqueue
 
 ## Develop
 
-Everything is in `Sources/App.swift`; `Sources/main.swift` only starts the app. Tests run the decision rules
+`Sources/App.swift` has the queue and the menu bar icon, `Sources/Panel.swift` the panel under it,
+`Sources/Settings.swift` the Settings window; `Sources/main.swift` only
+starts the app. Tests run the decision rules
 and full checks (update, merge, pause, errors) against a fake `gh`:
 
 ```sh
@@ -130,3 +168,13 @@ swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/us
 ```
 
 `scripts/make-app.sh` builds, bundles, signs (ad-hoc), and reinstalls the app.
+
+To try changes on a throwaway queue, with nothing merged:
+`open --env PRQUEUE_DIR=/tmp/prq ~/Applications/"PR Queue.app" --args --paused --panel`. `PRQUEUE_DIR` keeps the
+queue and settings apart from your real ones, `--paused` starts with Running off, and `--panel` opens the panel.
+Add `--env GH_TOKEN=bad` to see the logged-out banner.
+
+**Release**: bump `CFBundleShortVersionString` and `CFBundleVersion` in `App/Info.plist`, commit to `main`, then
+`scripts/release.sh "what changed"`. It uploads the build as GitHub release `prqueue-v<version>` in the repo named by
+`PRQReleasesRepo` (Info.plist), then updates and pushes `Casks/prqueue.rb`. Builds are Apple Silicon only (a
+two-arch build needs full Xcode).

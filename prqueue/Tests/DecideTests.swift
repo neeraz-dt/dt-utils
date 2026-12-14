@@ -40,13 +40,19 @@ import Testing
     #expect(pick([(.update, true, "fail"), (review, false, "pass")], keepOrder: false) == nil)
     #expect(pick([], keepOrder: true) == nil)
     #expect(repoOf("https://github.com/DrivetrainAi/tesseract/pull/6800") == "DrivetrainAi/tesseract")
+    for ok in ["o/r", " o/r/ ", "https://github.com/o/r", "https://github.com/o/r/pull/1", "github.com/o/r"] {
+        #expect(parseRepo(ok) == "o/r", "\(ok)")
+    }
+    for bad in ["", "o", "o/r/x", "o r/x", "https://github.com/o"] { #expect(parseRepo(bad) == nil, "\(bad)") }
+    #expect(isNewer("1.10", than: "1.9") && isNewer("1.1", than: "1.0") && !isNewer("1.1", than: "1.1"))
     let q = [("a", "main"), ("x", "pre"), ("b", "main"), ("c", "main")].map { Entry(url: $0.0, base: $0.1, title: $0.0) }
     func urls(_ l: [Entry]) -> String { l.map(\.url).joined() }
-    #expect(urls(moved(q, "b", -1)) == "bxac")    // up skips the preprod PR
-    #expect(urls(moved(q, "a", 1)) == "bxac")
-    #expect(urls(moved(q, "a", -1)) == "axbc")    // already first
-    #expect(urls(moved(q, "c", 1)) == "axbc")     // already last
-    #expect(urls(moved(q, "x", 1)) == "axbc")     // only PR on its branch
+    #expect(urls(moved(q, "b", onto: "a")) == "bxac")   // skips the preprod PR
+    #expect(urls(moved(q, "a", onto: "b")) == "bxac")
+    #expect(urls(moved(q, "a", onto: "c")) == "bxca")   // to the end; b and c shift up
+    #expect(urls(moved(q, "c", onto: "a")) == "cxab")
+    #expect(urls(moved(q, "a", onto: "x")) == "axbc")   // other branch: no change
+    #expect(urls(moved(q, "a", onto: "zz")) == "axbc")
     let build = PRInfo.Check(status: "IN_PROGRESS", conclusion: nil, state: nil, name: "Build")
     let title = PRInfo.Check(status: "COMPLETED", conclusion: "SUCCESS", state: nil, name: "title")
     let sher = PRInfo.Check(status: "COMPLETED", conclusion: "FAILURE", state: nil, name: "Sherlock")
