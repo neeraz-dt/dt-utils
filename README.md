@@ -2,7 +2,7 @@
 
 Small macOS menu bar apps. Each folder is its own Swift package with its own README and build script.
 
-<p align="center"><a href="prqueue/"><img src="prqueue/docs/panel-dark.png" width="320" alt="PR Queue's panel"></a></p>
+<p align="center"><a href="prqueue/docs/demo.mp4"><img src="prqueue/docs/demo-poster.jpg" width="640" alt="Watch PR Queue's 1-minute demo"></a></p>
 
 | App | What it does |
 | --- | --- |
