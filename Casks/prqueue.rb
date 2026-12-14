@@ -16,8 +16,8 @@ cask "prqueue" do
   app "PR Queue.app"
 
   # Signed ad hoc, not notarized: without this, macOS refuses to open the downloaded app ("damaged").
-  postflight do
-    system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/PR Queue.app"]
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/PR Queue.app"]
   end
 
   zap trash: [
