@@ -373,7 +373,7 @@ final class Queue {
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
             Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick(mineMaxAge: 0) } }
         }
-        Task { await tick() }   // also loads my PRs, so Add PRs is ready before the menu opens
+        Task { await tick() }   // also loads my PRs, so Your PRs is ready before the panel opens
     }
 
     private func save() { saveList(entries, file, "queue") }
@@ -394,16 +394,16 @@ final class Queue {
         }
     }
 
-    // My open PRs in every repo, for Add PRs and auto-add. Others' PRs are added by link.
+    // My open PRs in every repo, for Your PRs and auto-add. Others' PRs are added by link.
     var mine: [PRRef] = []
     private var mineAt: Date?       // when mine was last fetched
-    // Repos whose open PRs Add PRs lists. Set in Setup; a PR link from a new repo adds that repo.
+    // Repos whose open PRs Your PRs lists. Set in Settings; a PR link from a new repo adds that repo.
     var repos: [String] = [] {
         didSet { defaults.set(repos, forKey: "repos"); mine = []; mineAt = nil; browseLoaded = false; onChange() }
     }
     func hasRepo(_ r: String) -> Bool { repos.contains { $0.lowercased() == r.lowercased() } }
 
-    var browseLoaded = false        // false: Add PRs hasn't loaded yet ("Loading…", not "None")
+    var browseLoaded = false        // false: Your PRs hasn't loaded yet ("Loading…", not "None")
     private var browsing = false
 
     // Skipped if fetched within maxAge. `--author @me` goes through GitHub search (30 calls/min).
@@ -463,7 +463,7 @@ final class Queue {
         do {
             let i = try await view(url)
             entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)"))
-            if !hasRepo(repo) { repos.append(repo) }   // so Add PRs lists your PRs there too
+            if !hasRepo(repo) { repos.append(repo) }   // so Your PRs lists your PRs there too
             if check { await tick() }
         } catch { notify(Note(kind: .problem, text: "Can't add \(url): \(error.localizedDescription)")) }
     }

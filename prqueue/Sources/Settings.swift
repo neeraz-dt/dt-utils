@@ -415,7 +415,7 @@ struct SettingsView: View {
     private var reposPage: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup(title: "Repos",
-                          footer: "Add PRs lists your open PRs in the repos switched on. Pasting a PR link from another repo adds it.") {
+                          footer: "Your PRs (in the panel) lists your open PRs in the repos switched on. Pasting a PR link from another repo adds it.") {
                 if m.shown.isEmpty {
                     SettingRow(title: "No suggestions yet", detail: "Add a repo below.", divider: false) { EmptyView() }
                 }

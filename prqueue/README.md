@@ -69,7 +69,7 @@ Banners appear under it when something needs you:
 
 <p align="center"><img src="docs/panel-logged-out.png" width="380" alt="The panel showing the gh is logged out banner"></p>
 
-**Add PRs**
+**Adding PRs**
 - **Paste PR link**: copy a PR link, then click. Or drag a link from the browser onto the panel. A link from a repo
   that isn't in your list adds that repo too.
 - **Your PRs**: your open PRs in your repos, by repo. Click **+** to queue one; queued ones show a green tick.
