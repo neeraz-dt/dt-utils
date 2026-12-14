@@ -84,9 +84,9 @@ Keep order is on for it. Each row shows:
 | ⚠ | Needs a look: conflict, draft, closed, error, or blocked for a reason the app can't see |
 | ⏸ | Paused: the app won't act on it until the reason goes away |
 
-- One line per PR: marks, title, PR number. A second, orange line appears only when the PR needs you (paused, conflict,
-  draft), with the reason.
-- Hover a row for its status, how long CI has run, who approved and which checks failed.
+- One line per PR: marks, title, PR number. An orange ⏸ or ⚠ by the number means it needs you (paused, conflict,
+  draft).
+- Hover a row for the reason, its status, how long CI has run, who approved and which checks failed.
 - Click a row to open the PR.
 - The merge pill (**Squash / Merge**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
   Click it to switch how that PR merges.

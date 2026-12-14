@@ -209,7 +209,7 @@ struct QueueRow: View {
     @State private var hover = false
     @State private var dropOver = false
 
-    // ⚠ only when a person has to look; the reason is in the second line. Not while gh itself is broken:
+    // ⚠ only when a person has to look; the reason is in the hover text. Not while gh itself is broken:
     // the banner covers that.
     private var needsLook: Bool {
         c.q.ghProblem == nil && ["conflict", "draft", "closed", "error", "blocked: unknown"].contains { e.status.hasPrefix($0) }
@@ -234,18 +234,12 @@ struct QueueRow: View {
     }
 
     // One calm line: mark, title, number. The merge pill shows only when this PR differs from the default (or on
-    // hover); a second line only when something needs you. Everything else is in the hover text.
+    // hover); an orange icon when something needs you. The reason and everything else are in the hover text.
     private var row: some View {
         let t = splitTitle(e.title)
         return HStack(alignment: .center, spacing: 10) {
             StatusMarks(review: e.review, ci: e.ci)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(t.text).font(.system(size: 13)).lineLimit(1)
-                if e.paused || needsLook {
-                    Label(e.status, systemImage: e.paused ? "pause.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 11)).foregroundStyle(.orange).lineLimit(1)
-                }
-            }
+            Text(t.text).font(.system(size: 13)).lineLimit(1)
             Spacer(minLength: 6)
             if hover {
                 HStack(spacing: 2) {
@@ -253,6 +247,10 @@ struct QueueRow: View {
                     RowIcon(symbol: "xmark", help: "Remove from queue") { c.q.dismiss(e) }
                 }
             } else {
+                if e.paused || needsLook {
+                    Image(systemName: e.paused ? "pause.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.orange)
+                }
                 Text(t.number).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
             }
             if hover || e.mergeMethod != nil { MethodPill(e: e, q: c.q) }
