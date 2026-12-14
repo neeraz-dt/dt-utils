@@ -5,6 +5,8 @@ target branch, waits for CI and approval, and merges it (squash by default), one
 
 It uses the `gh` CLI and your existing `gh` login, so every update and merge is done as you.
 
+**[Watch the 1-minute demo](docs/demo.mp4)**
+
 <p align="center">
   <img src="docs/panel-dark.png" width="380" alt="The panel in dark mode: queued PRs grouped by repo and branch">
   &nbsp;
