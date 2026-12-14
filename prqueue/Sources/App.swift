@@ -620,7 +620,7 @@ final class QueuePanel: NSPanel {
 // Owns the menu bar icon, the panel under it, the Settings window and updates.
 // ObservableObject: the panel's SwiftUI view redraws whenever the queue changes.
 @MainActor
-final class MenuController: NSObject, ObservableObject {
+final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
     // With PRQUEUE_DIR, settings go to their own store too, so a test run can't change your real ones.
     let q = Queue(defaults: ProcessInfo.processInfo.environment["PRQUEUE_DIR"] == nil ? .standard
                   : UserDefaults(suiteName: "local.prqueue.scratch")!)
@@ -666,7 +666,6 @@ final class MenuController: NSObject, ObservableObject {
         p.isFloatingPanel = true; p.level = .popUpMenu
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        p.contentView = NSHostingView(rootView: PanelView(c: self))
         // Clicking anywhere else takes key focus away: close, like a menu.
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
@@ -676,8 +675,9 @@ final class MenuController: NSObject, ObservableObject {
 
     @objc func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
 
+    // The SwiftUI view exists only while the panel is open: a hidden one kept ~7 MB and redrew on every check.
     func showPanel() {
-        objectWillChange.send()
+        panel.contentView = NSHostingView(rootView: PanelView(c: self))
         placePanel()
         panel.makeKeyAndOrderFront(nil)
         item.button?.highlight(true)
@@ -686,6 +686,7 @@ final class MenuController: NSObject, ObservableObject {
 
     func hidePanel() {
         panel.orderOut(nil)
+        panel.contentView = nil
         item.button?.highlight(false)
     }
 
@@ -739,12 +740,17 @@ final class MenuController: NSObject, ObservableObject {
         w.titlebarAppearsTransparent = true; w.titleVisibility = .hidden
         w.isOpaque = false; w.backgroundColor = .clear   // let the blur show what's behind
         w.toolbar = NSToolbar(); w.toolbarStyle = .unified   // empty: places the window buttons like other apps
+        w.delegate = self   // windowWillClose drops it, so its ~19 MB of views are freed
         setupWindow = w
         NSApp.activate(ignoringOtherApps: true)   // a menu bar app must come forward for its window to show
         w.makeKeyAndOrderFront(nil)
         // After showing: SwiftUI shrinks a new window to its smallest size. Reopen where you last left it.
         if !w.setFrameUsingName("Settings") { w.setContentSize(NSSize(width: 780, height: 560)); w.center() }
         w.setFrameAutosaveName("Settings")
+    }
+
+    func windowWillClose(_ n: Notification) {
+        if (n.object as? NSWindow) === setupWindow { setupWindow = nil }
     }
 
     // MARK: Updates
