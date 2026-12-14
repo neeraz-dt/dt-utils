@@ -667,6 +667,8 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         p.isFloatingPanel = true; p.level = .popUpMenu
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Built once, at launch: a view built at open time measured 0×0 (an empty panel), and rebuilding cost ~40 ms.
+        p.contentView = NSHostingView(rootView: PanelView(c: self))
         // Clicking anywhere else takes key focus away: close, like a menu.
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
@@ -676,12 +678,11 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
 
     @objc func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
 
-    // The view is built on first open (saves ~8 MB until then) and kept: rebuilding it took ~40 ms per open,
-    // reusing it under 1 ms. It doesn't redraw while hidden; this one redraw brings it up to date.
+    // The view doesn't redraw while hidden; this one redraw brings it up to date.
     func showPanel() {
-        if panel.contentView == nil { panel.contentView = NSHostingView(rootView: PanelView(c: self)) }
         objectWillChange.send()
         placePanel()
+        DispatchQueue.main.async { self.placePanel() }   // again once SwiftUI has measured the list
         panel.makeKeyAndOrderFront(nil)
         item.button?.highlight(true)
         Task { await q.tick() }   // opening starts a check; it doesn't wait for it
