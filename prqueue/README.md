@@ -203,3 +203,7 @@ from public Swift repos.
 `scripts/release.sh "what changed"`. It uploads the build as GitHub release `prqueue-v<version>` in the repo named by
 `PRQReleasesRepo` (Info.plist), then updates and pushes `Casks/prqueue.rb`. Builds are Apple Silicon only (a
 two-arch build needs full Xcode).
+
+## License
+
+MIT. See [LICENSE](../LICENSE).
