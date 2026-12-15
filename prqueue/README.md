@@ -57,8 +57,8 @@ Reopen it from the panel: the gear (⌘,), or `open -a "PR Queue" --args --setti
 
 ```sh
 git clone https://github.com/neeraz-dt/dt-utils.git && cd dt-utils/prqueue
-scripts/make-app.sh                  # builds PR Queue.app and installs it to ~/Applications
-open ~/Applications/"PR Queue.app"
+scripts/make-app.sh                  # builds PR Queue.app and installs it to /Applications
+open -a "PR Queue"
 ```
 
 ## Use it
@@ -163,7 +163,7 @@ auto-added again).
 | ⚠ "gh timed out" | A `gh` call took over 2 minutes and was stopped. Check `gh auth status` and your network |
 | A repo's PRs missing from Your PRs | `gh` can't read that repo (no access, or renamed). Run `gh pr list -R owner/repo` to see why |
 | "Couldn't update with Homebrew" | Installed from source, not the cask: rebuild with `scripts/make-app.sh`, or switch to the cask |
-| App doesn't start after a rebuild | Run `open ~/Applications/"PR Queue.app"` again |
+| App doesn't start after a rebuild | Run `open -a "PR Queue"` again |
 
 ## Data
 
@@ -176,7 +176,7 @@ never overwritten.
 Quit from the panel (⌘Q), turn off Start at login, then `brew uninstall --zap --cask prqueue`. From source:
 
 ```sh
-rm -rf ~/Applications/"PR Queue.app" ~/Library/Application\ Support/PRQueue
+rm -rf /Applications/"PR Queue.app" ~/Library/Application\ Support/PRQueue
 defaults delete local.prqueue
 ```
 
@@ -204,7 +204,7 @@ swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/us
 `scripts/make-app.sh` builds, bundles, signs (ad-hoc), and reinstalls the app.
 
 To try changes on a throwaway queue, with nothing merged:
-`open --env PRQUEUE_DIR=/tmp/prq ~/Applications/"PR Queue.app" --args --paused --panel`. `PRQUEUE_DIR` keeps the
+`open --env PRQUEUE_DIR=/tmp/prq /Applications/"PR Queue.app" --args --paused --panel`. `PRQUEUE_DIR` keeps the
 queue and settings apart from your real ones, `--paused` starts with Running off, and `--panel` opens the panel.
 Add `--env GH_TOKEN=bad` to see the logged-out banner. The screenshots in `docs/` were made this way, with open PRs
 from public Swift repos.
