@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Publishes the version in App/Info.plist: builds the app, uploads it as GitHub release prqueue-v<version>,
-# then points Casks/prqueue.rb at it and pushes that, so `brew upgrade` and the app's Update item see it.
+# plus a .dmg for people without Homebrew; then points Casks/prqueue.rb at it and pushes that, so `brew upgrade` and the app's Update item see it.
 # Bump CFBundleShortVersionString (and CFBundleVersion) first. Usage: scripts/release.sh "what changed"
 set -euo pipefail
 cd "${0:A:h}/.."
@@ -12,7 +12,8 @@ scripts/make-app.sh --no-install
 zip="dist/PRQueue-$v.zip"
 rm -f "$zip"
 ditto -c -k --keepParent "dist/PR Queue.app" "$zip"
-gh release create "prqueue-v$v" "$zip" -R "$repo" --title "PR Queue $v" --notes "${1:-}"
+dmg=$(scripts/make-dmg.sh)
+gh release create "prqueue-v$v" "$dmg" "$zip" -R "$repo" --title "PR Queue $v" --notes "${1:-}"
 cask=../Casks/prqueue.rb
 sed -i '' -e "s/^  version \".*\"/  version \"$v\"/" \
           -e "s/^  sha256 \".*\"/  sha256 \"$(shasum -a 256 "$zip" | cut -d' ' -f1)\"/" "$cask"

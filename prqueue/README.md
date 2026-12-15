@@ -32,6 +32,16 @@ open -a "PR Queue"
 
 The app isn't notarized by Apple; the cask clears the download flag so macOS opens it anyway.
 
+**Without Homebrew:** download `PRQueue-<version>.dmg` from the
+[latest release](https://github.com/neeraz-dt/dt-utils/releases?q=prqueue), open it, and drag **PR Queue** onto
+**Applications**. Install `gh` yourself (`brew install gh`, or see [cli.github.com](https://cli.github.com)). The
+first time you open it, macOS says "PR Queue Not Opened" because the app isn't notarized. Click **Done**, then
+open **System Settings → Privacy & Security** and click **Open Anyway** by PR Queue. Or run this once:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/PR Queue.app"
+```
+
 **Settings** opens on first run. Check three panes:
 1. **Account** (top of the sidebar): shows the `gh` login, or the command to run if `gh` is missing or logged out.
 2. **Repos**: switch on the repos whose PRs you want listed. It suggests the ones you've opened PRs in lately.
