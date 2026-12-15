@@ -1,8 +1,8 @@
 # brew tap neeraz-dt/dt-utils https://github.com/neeraz-dt/dt-utils && brew install --cask prqueue
 # version and sha256 are set by prqueue/scripts/release.sh.
 cask "prqueue" do
-  version "1.2"
-  sha256 "ce9f64026adf18e6ddcd37aed88dc7c1942fcc685e5f7e40661cf6a5a0c1654e"
+  version "1.3"
+  sha256 "94d2cab6abb7f788a88fb698810047349344424de9a97e68ab51859b1d185e3d"
 
   url "https://github.com/neeraz-dt/dt-utils/releases/download/prqueue-v#{version}/PRQueue-#{version}.zip"
   name "PR Queue"
