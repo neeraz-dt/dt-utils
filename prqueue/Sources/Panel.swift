@@ -86,7 +86,7 @@ struct PanelView: View {
         }
         if let u = c.update {
             Banner(symbol: "arrow.down.circle.fill", color: Brand.a, title: "PR Queue \(u.version) is available",
-                   detail: c.updating ? "Updating…" : "Installs through Homebrew and relaunches.") {
+                   detail: c.updating ? "Updating…" : "Updates in place if you installed with Homebrew.") {
                 Button("Update", action: c.installUpdate).controlSize(.small).buttonStyle(.borderedProminent).disabled(c.updating)
             }
         }

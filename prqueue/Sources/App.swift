@@ -783,7 +783,14 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         updating = true
         Task {
             defer { updating = false }
+            // Installed from the .dmg: there's nothing to upgrade, so just open the download page.
+            guard (try? await runCLI(["brew", "list", "--cask", "prqueue"])) != nil else {
+                if let url = URL(string: u.page) { NSWorkspace.shared.open(url) }
+                return
+            }
             do {
+                // brew upgrade skips refreshing taps it fetched within the last day, so it wouldn't see this release yet.
+                _ = try await runCLI(["brew", "update", "--quiet"], timeout: 600)
                 _ = try await runCLI(["brew", "upgrade", "--cask", "prqueue"], timeout: 600)
                 // A child shell reopens the app after this copy quits (the one-copy guard would stop it sooner).
                 let p = Process()
