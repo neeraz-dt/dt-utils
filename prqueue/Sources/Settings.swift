@@ -373,7 +373,7 @@ struct SettingsView: View {
     private var mergingPage: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup(title: "Default merge method",
-                          footer: "If a repo doesn't allow this one, its PRs use one it does. To change one PR: hover its row in the panel, then click the pill.") {
+                          footer: "If a repo doesn't allow this one, its PRs use one it does. To change one PR: right-click its row in the panel, then Merge With.") {
                 HStack(spacing: 14) { ForEach(MergeMethod.allCases, id: \.self) { methodTile($0) } }.padding(14)
             }
             SettingsGroup(title: "Keep order",

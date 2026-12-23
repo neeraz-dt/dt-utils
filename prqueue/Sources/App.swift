@@ -135,13 +135,17 @@ func decide(_ i: PRInfo, ci: String) -> Action {
     if i.state == "MERGED" { return .done }
     if i.state == "CLOSED" { return .pause("closed") }
     if i.isDraft { return .pause("draft") }
+    // Before BEHIND: falling behind must not lift these pauses, the reason is still there.
+    if ci == "fail" { return .pause("blocked: a required check failed") }
+    if i.reviewDecision == "CHANGES_REQUESTED" { return .pause("blocked: changes requested") }
     switch i.mergeStateStatus {
     case "BEHIND": return .update
-    case "CLEAN", "UNSTABLE", "HAS_HOOKS": return .merge     // UNSTABLE = only non-required checks failing
+    case "CLEAN", "HAS_HOOKS": return .merge
+    // Some check isn't green. On a branch with required checks ci counts only those, so it's "pass" here.
+    // On a branch with none, every check counts: wait for them.
+    case "UNSTABLE": return ci == "pending" ? .wait("CI running") : .merge
     case "DIRTY": return .pause("conflict")
     case "BLOCKED":
-        if ci == "fail" { return .pause("blocked: a required check failed") }
-        if i.reviewDecision == "CHANGES_REQUESTED" { return .pause("blocked: changes requested") }
         if ci == "pending" { return .wait("CI running") }
         if i.reviewDecision == "REVIEW_REQUIRED" { return .wait("review: waiting for approval") }
         // Often only for a moment, e.g. right after another PR merges and GitHub is still working out the new state.
@@ -236,7 +240,7 @@ func ghProblemOf(_ error: Error) -> String? {
 // Version strings compared number by number, so 1.10 is newer than 1.9.
 func isNewer(_ a: String, than b: String) -> Bool { a.compare(b, options: .numeric) == .orderedDescending }
 
-struct Entry: Codable {
+struct Entry: Codable, Equatable {
     let url: String
     var base: String      // target branch; refreshed every check
     var title: String
@@ -244,7 +248,7 @@ struct Entry: Codable {
     var paused = false
     var review: String?   // optional so queue.json from older builds still loads
     var ci: String?
-    var stuckNotified: Bool?   // already told you it's approved, CI passed, and still blocked
+    var notified: String?      // the status we already sent a notification about, so each problem is told once
     var approvers: [String]?   // for the hover text
     var failedChecks: [String]?
     var ciSince: Date?         // earliest start among checks still running
@@ -254,6 +258,8 @@ struct Entry: Codable {
     var repo: String { repoOf(url) ?? "" }
     // PRs merge one at a time per target branch. `main` in two repos are two separate lines.
     var branchKey: String { "\(repo.lowercased())|\(base)" }
+    // Its merge or update failed the same way twice: other PRs go first (see check()).
+    var keepsFailing: Bool { notified == status && status.hasPrefix("error: ") }
 }
 
 // Why a PR needs you, for its row. nil: nothing to do but wait.
@@ -267,7 +273,7 @@ func reason(_ e: Entry) -> String? {
         let failed = (e.failedChecks ?? []).filter { !$0.hasSuffix("(not required)") }
         return failed.isEmpty ? "A required check failed" : "Failed: \(failed.joined(separator: ", "))"
     case let s where s.hasPrefix("blocked: unknown"):   // often gone by the next check, so wait for the second
-        return e.stuckNotified == true ? "GitHub blocks the merge. Open it to see why" : nil
+        return e.notified == e.status ? "GitHub blocks the merge. Open it to see why" : nil
     case let s where s.hasPrefix("dropped"): return "D" + s.dropFirst()
     case let s where s.hasPrefix("error: "): return String(s.dropFirst(7).prefix(1)).uppercased() + s.dropFirst(8)
     default: return e.paused ? e.status : nil
@@ -299,8 +305,8 @@ struct Merged: Codable {
 
 // Reads a saved JSON list. An unreadable file is moved aside (never overwritten) and reported.
 func loadList<T: Decodable>(_ file: URL, _ what: String) -> [T] {
-    guard let d = try? Data(contentsOf: file) else { return [] }
-    if let v = try? JSONDecoder().decode([T].self, from: d) { return v }
+    guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+    if let d = try? Data(contentsOf: file), let v = try? JSONDecoder().decode([T].self, from: d) { return v }
     let bad = file.deletingPathExtension().appendingPathExtension("bad-\(Int(Date().timeIntervalSince1970)).json")
     try? FileManager.default.moveItem(at: file, to: bad)
     postNotification("Couldn't read the saved \(what). Kept it as \(bad.lastPathComponent); starting empty.")
@@ -330,7 +336,8 @@ func moved(_ list: [Entry], _ url: String, onto target: String) -> [Entry] {
 @MainActor
 final class Queue {
     var onChange: () -> Void = {}
-    var entries: [Entry] = [] { didSet { save(); onChange() } }
+    // Only on a real change: a check rewrites every entry, mostly with what it already had.
+    var entries: [Entry] = [] { didSet { if entries != oldValue { save(); onChange() } } }
     var running = true {
         didSet {
             defaults.set(running, forKey: "running")
@@ -443,7 +450,8 @@ final class Queue {
         // Every 60s while anything is queued (approvals, pushes and fixes happen on GitHub and need catching),
         // or while auto-add is on (it has to notice new approvals).
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
-            Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick(mineMaxAge: 0) } }
+            // My PRs are only needed fresh for auto-add; opening the panel refreshes them anyway.
+            Task { @MainActor in if !self.entries.isEmpty || self.autoAdd { await self.tick(mineMaxAge: self.autoAdd ? 0 : 600) } }
         }
         Task { await tick() }   // also loads my PRs, so Your PRs is ready before the panel opens
     }
@@ -452,6 +460,7 @@ final class Queue {
 
     private func recordMerge(_ e: Entry, byApp: Bool) {
         merged.append(Merged(url: e.url, title: e.title, base: e.base, at: Date(), byApp: byApp))
+        mine.removeAll { $0.url == e.url }   // else auto-add would queue it again from the list fetched before the merge
         remove(e); tell(.merged, "Merged \(e.title)", e.url)
     }
 
@@ -469,19 +478,23 @@ final class Queue {
 
     // Undo outlives the message: it goes back through every removal until the panel closes.
     // One item per removal: a single PR, or a whole cleared queue.
-    private var removed: [[(entry: Entry, at: Int)]] = []
+    // after: the PR ahead of it in its merge line. Not an index: the list changes while the panel is open.
+    private var removed: [[(entry: Entry, after: String?)]] = []
     func forgetRemoved() { removed = []; notice = nil }
 
     // Removed by hand: don't auto-add them again.
     func dismiss(_ e: Entry) { dismiss([e]) }
     func dismiss(_ list: [Entry]) {
         let urls = Set(list.map(\.url))
-        let gone = entries.enumerated().filter { urls.contains($1.url) }.map { (entry: $1, at: $0) }
+        let gone = entries.filter { urls.contains($0.url) }.map { (entry: $0, after: neighbor($0, -1)?.url) }
         guard let first = gone.first?.entry else { return }
         removed.append(gone)
         dismissed.formUnion(urls)
         entries.removeAll { urls.contains($0.url) }
-        show(Notice(text: gone.count == 1 ? "Removed \(first.title)" : "Removed \(gone.count) PRs from \(first.base)", canUndo: true))
+        // Removing it here doesn't take it out of GitHub's own merge queue.
+        let inGitHubQueue = gone.contains { $0.entry.mergeQueueHead != nil }
+        let what = gone.count == 1 ? first.title : "\(gone.count) PRs from \(first.base)"
+        show(Notice(text: inGitHubQueue ? "Removed, but GitHub's merge queue still has \(what)" : "Removed \(what)", canUndo: true))
     }
 
     // Added by hand: auto-add may track it again, and there's no removal left to undo.
@@ -496,7 +509,12 @@ final class Queue {
         guard let batch = removed.popLast() else { return }
         notice = nil
         var list = entries
-        for r in batch where !list.contains(where: { $0.url == r.entry.url }) { list.insert(r.entry, at: min(r.at, list.count)) }
+        for r in batch where !list.contains(where: { $0.url == r.entry.url }) {
+            // Behind the PR it followed; if that one is gone (merged), at the front of its line.
+            let k = list.firstIndex { $0.url == r.after }.map { $0 + 1 }
+                ?? list.firstIndex { $0.branchKey == r.entry.branchKey } ?? list.count
+            list.insert(r.entry, at: k)
+        }
         dismissed.subtract(batch.map(\.entry.url))
         entries = list
         Task { await tick() }
@@ -557,8 +575,9 @@ final class Queue {
     private func withCI(_ prs: [PRRef]) async -> [PRRef] {
         func key(_ p: PRRef) -> String { "\(p.repo)|\(p.baseRefName ?? "")" }
         let required = await withTaskGroup(of: (String, Set<String>?).self) { g in
-            for p in prs where p.baseRefName != nil {
-                g.addTask { await (key(p), self.requiredChecks(p.repo, p.baseRefName!)) }   // cached: repeats are free
+            var seen: Set<String> = []   // once per branch: tasks started together would all miss the cache
+            for p in prs where p.baseRefName != nil && seen.insert(key(p)).inserted {
+                g.addTask { await (key(p), self.requiredChecks(p.repo, p.baseRefName!)) }
             }
             var r: [String: Set<String>?] = [:]
             for await (k, names) in g { r[k] = names }
@@ -582,10 +601,11 @@ final class Queue {
 
     func add(_ raw: String, check: Bool = true) async {
         guard let url = prLink(raw), let repo = repoOf(url) else {
-            return addFailed("Not a PR link: \(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))")
+            return addFailed("That isn't a PR link")   // not echoed: the clipboard may hold anything
         }
         guard !adding.contains(url) else { return }
-        if let e = entries.first(where: { $0.url == url }) { return show(Notice(text: "Already queued: \(e.title)")) }
+        // GitHub ignores letter case in owner and repo names.
+        if let e = entries.first(where: { $0.url.lowercased() == url.lowercased() }) { return show(Notice(text: "Already queued: \(e.title)")) }
         adding.append(url); defer { adding.removeAll { $0 == url } }
         addedAgain(url)
         do {
@@ -693,11 +713,11 @@ final class Queue {
     private func setWait(_ e: Entry, _ why: String) {
         let stuck = why.hasPrefix("blocked: unknown") || why == droppedNote
         let prev = entries.first(where: { $0.url == e.url })
-        if stuck, prev?.status == why, prev?.stuckNotified != true {
+        if stuck, prev?.status == why, prev?.notified != why {
             tell(.blocked, why == droppedNote ? "\(e.title): \(why)" : "Approved and CI passed, but merge is blocked: \(e.title)", e.url)
-            set(e.url) { $0.stuckNotified = true }
+            set(e.url) { $0.notified = why }
         }
-        set(e.url) { $0.status = why; if !stuck { $0.stuckNotified = nil } }
+        set(e.url) { $0.status = why; if !stuck { $0.notified = nil } }
     }
     private let droppedNote = "dropped from GitHub's merge queue: push a fix, or remove it and add it again"
 
@@ -706,9 +726,9 @@ final class Queue {
     private func setFailed(_ e: Entry, _ error: Error) {
         let why = "error: \(error.localizedDescription.prefix(160))"
         let prev = entries.first(where: { $0.url == e.url })
-        let tellNow = ghProblem == nil && prev?.status == why && prev?.stuckNotified != true
+        let tellNow = ghProblem == nil && prev?.status == why && prev?.notified != why
         if tellNow { tell(.blocked, "Can't merge \(e.title): \(why.dropFirst(7))", e.url) }
-        set(e.url) { $0.status = why; if tellNow { $0.stuckNotified = true } }
+        set(e.url) { $0.status = why; if tellNow { $0.notified = why } }
     }
 
     // Refresh the dots on every PR, then act on at most one PR per base branch (see pick()).
@@ -752,7 +772,9 @@ final class Queue {
                 $0.base = i.baseRefName; $0.review = i.reviewDecision ?? ""; $0.ci = ci
                 $0.approvers = (i.latestReviews ?? []).filter { $0.state == "APPROVED" }.compactMap { $0.author?.login }
                 $0.failedChecks = runs.filter { failedStates.contains($0.conclusion ?? $0.state ?? "") }
-                    .compactMap { c in (c.name ?? c.context).map { required?.contains($0) == true ? $0 : "\($0) (not required)" } }
+                    .compactMap { c in (c.name ?? c.context).map { name in
+                        // A branch that requires none: every check counts.
+                        required.map { $0.isEmpty || $0.contains(name) } == true ? name : "\(name) (not required)" } }
                 $0.ciSince = runs.filter(\.isRunning).compactMap { $0.startedAt.flatMap(iso.date(from:)) }.min()
             }
             // Pauses are all automatic, so lift one once GitHub no longer gives a reason for it.
@@ -769,23 +791,32 @@ final class Queue {
             }
             // Merged or paused (closed, draft, conflict, failed check, changes requested): every PR, not just the one picked.
             var live: [(e: Entry, i: PRInfo, a: Action)] = []
-            for e in group {
-                guard let i = infos[e.url] else { set(e.url) { $0.status = "error: gh pr view failed" }; continue }
+            let inOrder = keepOrder.contains(key)
+            line: for e in group {
+                // Keep order: a PR we couldn't read holds its place, so nothing behind it goes first.
+                guard let i = infos[e.url] else {
+                    set(e.url) { $0.status = "error: gh pr view failed" }
+                    if inOrder { break }
+                    continue
+                }
                 switch decide(i, ci: e.ci ?? "unknown") {
                 case .done: recordMerge(e, byApp: e.mergeQueueHead != nil)
                 case .pause(let why): set(e.url) { $0.paused = true; $0.status = why }; tell(.paused, "Paused \(e.title): \(why)", e.url)
                 case let a where e.mergeQueueHead == i.headRefOid:
                     // Already handed to GitHub's merge queue: leave it alone while it's in there. If GitHub dropped it,
                     // don't put the same commit back: it would go round forever.
-                    guard let mq = try? await mergeQueue(e.url), !mq.isInMergeQueue else { continue }
+                    guard let mq = try? await mergeQueue(e.url) else { if inOrder { break line }; continue }
+                    if mq.isInMergeQueue { set(e.url) { $0.status = "in GitHub's merge queue" }; continue }
                     live.append((e, i, a == .merge ? .wait(droppedNote) : a))
                 case let a: live.append((e, i, a))
                 }
             }
-            let k = pick(live.map { ($0.a, ["APPROVED", ""].contains($0.e.review ?? "?"), $0.e.ci ?? "none") },
-                         keepOrder: keepOrder.contains(key))
+            // Any order: a PR that keeps failing goes last, so it can't hold up the ones that would merge.
+            if !inOrder { live = live.filter { !$0.e.keepsFailing } + live.filter(\.e.keepsFailing) }
+            let k = pick(live.map { ($0.a, ["APPROVED", ""].contains($0.e.review ?? "?"), $0.e.ci ?? "none") }, keepOrder: inOrder)
             for (n, x) in live.enumerated() where n != k {
-                if case .wait(let why) = x.a { setWait(x.e, why) } else { set(x.e.url) { $0.status = "queued" } }
+                if case .wait(let why) = x.a { setWait(x.e, why) }
+                else if !x.e.keepsFailing { set(x.e.url) { $0.status = "queued" } }   // its error stays on the row
             }
             guard let k else { continue }
             let (e, i, a) = live[k]
@@ -805,7 +836,7 @@ final class Queue {
                         _ = try await gh(["pr", "merge", e.url, "--\(method(now).rawValue)", "--match-head-commit", i.headRefOid])
                     }
                     if mq.isMergeQueueEnabled {
-                        set(e.url) { $0.mergeQueueHead = i.headRefOid; $0.status = "in GitHub's merge queue"; $0.stuckNotified = nil }
+                        set(e.url) { $0.mergeQueueHead = i.headRefOid; $0.status = "in GitHub's merge queue"; $0.notified = nil }
                     } else {
                         recordMerge(e, byApp: true)
                     }

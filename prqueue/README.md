@@ -129,6 +129,7 @@ them all at once would waste their CI runs.
 
 "Required CI" means the checks the target branch requires (from its branch settings), using the latest run of
 each. Failing checks that aren't required (for example the PR description checks) don't block a merge.
+If the branch requires no checks at all, every check counts: the app waits for running ones and pauses on a failed one.
 
 **Paused PRs**: closed, draft, conflict, a failed required check, or changes requested. The pause lifts by itself
 once GitHub no longer shows the reason.

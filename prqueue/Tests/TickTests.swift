@@ -309,7 +309,7 @@ extension Queue {
         await q.add("not a link", check: false)
         #expect(q.queued == ["#1 PR 1", "#2 PR 2"])
         #expect(q.repos == ["o/r", "x/y"])
-        #expect(gh.notes == ["Not a PR link: not a link"])
+        #expect(gh.notes == ["That isn't a PR link"])
     }
 
     // `main` in two repos are separate merge lines: one merge each in the same check.
@@ -486,15 +486,17 @@ extension Queue {
         for n in 1...5 { gh.pr(n, "BLOCKED", base: n % 2 == 0 ? "pre" : "main") }
         let q = await makeQueue(gh, 1, 2, 3, 4, 5)
         await q.tick()
-        let before = q.queued
+        // Each branch's own order is what counts; where the branches sit among each other is never shown.
+        func lines() -> [[String]] { q.groups.map { $0.items.map(\.title) } }
+        let before = lines()
         q.dismiss(q.groups.first { $0.items[0].base == "main" }!.items)
         #expect(q.entries.map(\.base) == ["pre", "pre"] && q.notice?.text == "Removed 3 PRs from main")
         q.undoRemove()
-        #expect(q.queued == before)
+        #expect(lines() == before)
         q.dismiss(q.entries.filter { $0.base == "main" })
         await q.add(url(3), check: false)   // one added back by hand: undo returns the other two, once
         q.undoRemove()
-        #expect(q.queued.sorted() == before)
+        #expect(lines() == before)   // back in their old places around it
     }
 
     @Test func undoRemove() async {
@@ -524,7 +526,7 @@ extension Queue {
 
     @Test func reasons() {
         func r(_ status: String, stuck: Bool? = nil, failed: [String]? = nil) -> String? {
-            reason(Entry(url: url(1), base: "main", title: "", status: status, stuckNotified: stuck, failedChecks: failed))
+            reason(Entry(url: url(1), base: "main", title: "", status: status, notified: stuck == true ? status : nil, failedChecks: failed))
         }
         #expect(r("queued") == nil && r("CI running") == nil && r("review: waiting for approval") == nil)
         #expect(r("conflict") == "Conflicts with main")
@@ -559,5 +561,115 @@ extension Queue {
         q.dismiss(q.entry(1)!)
         await q.tick(mineMaxAge: 0)
         #expect(q.entries.isEmpty)
+    }
+
+    // Keep order: a PR that couldn't be read holds its place.
+    @Test func keepOrderHoldsWhenFirstCantBeRead() async {
+        gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN")
+        let q = await makeQueue(gh, 1, 2)
+        q.keepOrder = ["o/r|main"]
+        let pr1 = gh.prs[url(1)]; gh.prs[url(1)] = nil
+        await q.tick()
+        #expect(gh.did.isEmpty && q.queued == ["#1 PR 1", "#2 PR 2"])
+        gh.prs[url(1)] = pr1
+        await q.tick()
+        #expect(gh.did == ["merge 1"])
+    }
+
+    // A branch that requires no checks: every check counts, so a failed or running one holds the merge.
+    @Test func noRequiredChecksStillWaitsForCI() async {
+        gh.required["main"] = []
+        gh.pr(1, "UNSTABLE", checks: [buildRunning]); gh.pr(2, "UNSTABLE", checks: [buildFailed])
+        let q = await makeQueue(gh, 1, 2)
+        await q.tick()
+        #expect(gh.did.isEmpty)
+        #expect(q.entry(1)?.status == "CI running" && q.entry(2)?.paused == true)
+        #expect(reason(q.entry(2)!) == "Failed: Build")
+        gh.pr(1, "CLEAN")
+        await q.tick()
+        #expect(gh.did == ["merge 1"])
+    }
+
+    // Falling behind doesn't lift a pause whose reason is still there.
+    @Test func behindKeepsPause() async {
+        gh.pr(1, "BLOCKED", checks: [buildFailed])
+        let q = await makeQueue(gh, 1)
+        await q.tick()
+        gh.pr(1, "BEHIND", checks: [buildFailed])
+        await q.tick()
+        #expect(q.entry(1)?.paused == true && reason(q.entry(1)!) == "Failed: Build")
+        #expect(gh.did.isEmpty && gh.notes == ["Paused #1 PR 1: blocked: a required check failed"])
+    }
+
+    // Any order: a PR whose merge keeps being refused doesn't hold up the others, and is still retried.
+    @Test func failingMergeDoesNotBlockOthers() async {
+        gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN")
+        gh.onMerge = { [gh] in gh.mergeError = gh.did.last == "merge 1" ? "no permission" : nil }
+        let q = await makeQueue(gh, 1, 2)
+        for _ in 1...4 { await q.tick() }
+        #expect(gh.did == ["merge 1", "merge 1", "merge 2", "merge 1"])
+        #expect(q.queued == ["#1 PR 1"] && q.entry(1)?.status == "error: no permission")
+    }
+
+    // Each different problem is told once.
+    @Test func tellsAgainWhenTheErrorChanges() async {
+        gh.pr(1, "CLEAN")
+        let q = await makeQueue(gh, 1)
+        gh.mergeError = "error X"
+        await q.tick(); await q.tick()
+        gh.mergeError = "error Y"
+        await q.tick(); await q.tick(); await q.tick()
+        #expect(gh.notes == ["Can't merge #1 PR 1: error X", "Can't merge #1 PR 1: error Y"])
+    }
+
+    // The list of my PRs is reused for 2 minutes: a PR merged meanwhile must not be auto-added from it.
+    @Test func autoAddSkipsJustMerged() async {
+        gh.pr(1, "CLEAN")
+        gh.mine = #"[{"url":"\#(url(1))","number":1,"title":"PR 1","isDraft":false,"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[]}]"#
+        let q = await makeQueue(gh)
+        q.autoAdd = true
+        await q.tick(); await q.tick()
+        #expect(q.merged.count == 1 && gh.notes == ["Auto-added #1 PR 1", "Merged #1 PR 1"])
+    }
+
+    // Undo puts a PR back behind the one it followed, even if the list changed meanwhile.
+    @Test func undoAfterTheListChanged() async {
+        gh.pr(1, "CLEAN"); gh.pr(2, "BLOCKED", review: "REVIEW_REQUIRED"); gh.pr(3, "BLOCKED", review: "REVIEW_REQUIRED")
+        let q = await makeQueue(gh, 1, 2, 3)
+        q.dismiss(q.entry(2)!)
+        await q.tick()   // 1 merges
+        q.undoRemove()
+        #expect(q.queued == ["#2 PR 2", "#3 PR 3"])
+    }
+
+    @Test func sameLinkInAnotherLetterCase() async {
+        gh.pr(1, "BLOCKED")
+        let q = await makeQueue(gh, 1)
+        await q.add("https://github.com/O/R/pull/1", check: false)
+        #expect(q.queued == ["#1 PR 1"] && q.notice?.text == "Already queued: #1 PR 1")
+    }
+
+    // queue.json from the oldest build has only these keys. A new field must be optional, or this fails.
+    @Test func loadsQueueFileFromOldestBuild() throws {
+        let name = UUID().uuidString, d = UserDefaults(suiteName: name)!
+        defer { d.removePersistentDomain(forName: name) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(##"[{"url":"\##(url(7))","base":"main","title":"#7 Old","status":"conflict","paused":true}]"##.utf8)
+            .write(to: dir.appendingPathComponent("queue.json"))
+        let q = Queue(dir: dir, defaults: d, gh: { _ in Data() }, notify: { _ in })
+        #expect(q.queued == ["#7 Old"] && q.entry(7)?.paused == true)
+    }
+
+    // A check that changes nothing doesn't rewrite queue.json.
+    @Test func idleCheckDoesNotSave() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for n in 1...3 { gh.pr(n, "BLOCKED", review: "REVIEW_REQUIRED") }
+        let q = await makeQueue(gh, 1, 2, 3, dir: dir)
+        await q.tick(); await q.tick()
+        let file = dir.appendingPathComponent("queue.json")
+        try FileManager.default.removeItem(at: file)
+        await q.tick()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 }
