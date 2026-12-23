@@ -71,8 +71,8 @@ Click the merge-arrows icon in the menu bar to open the panel; click it again, p
 close it. The number next to the icon is how many PRs are queued; the icon turns into ⚠ when a queued PR is paused or
 `gh` stops working.
 
-**At the top**: who `gh` acts as and when it last checked, then **Refresh** (⌘R), **Settings** (⌘,) and **Quit** (⌘Q, asks first while PRs
-are queued).
+**At the top**: who `gh` acts as and when it last checked, then **Pause / Resume** (⌘P), **Refresh** (⌘R) and **Settings** (⌘,).
+⌘Q quits; it asks first while PRs are queued.
 Banners appear under it when something needs you:
 
 | Banner | Means |
@@ -80,7 +80,7 @@ Banners appear under it when something needs you:
 | gh is logged out / gh isn't installed | Every `gh` call fails, so nothing updates or merges. Run the command it shows, then **Check again** |
 | Finish setup | No repos picked yet |
 | Ready to merge for you | New install: nothing merges until you click **Start** |
-| Paused | Running is off (Settings → General). **Resume** turns it back on |
+| Paused | The queue is paused (the pause button, or Running in Settings → General). **Resume** turns it back on |
 | PR Queue x.y is available | **Update** upgrades through Homebrew and relaunches |
 
 <p align="center"><img src="docs/panel-logged-out.png" width="380" alt="The panel showing the gh is logged out banner"></p>
@@ -88,7 +88,8 @@ Banners appear under it when something needs you:
 **Adding PRs**
 - **Paste PR link**: copy a PR link, then click. Or drag a link from the browser onto the panel. A link from a repo
   that isn't in your list adds that repo too.
-- **Your PRs**: your open PRs in your repos, by repo. Click **+** to queue one; queued ones show a green tick.
+- **Your PRs**: your open PRs in your repos, by repo. Click **+** to queue one, and its green tick to
+  take it out again.
   Click a repo's name to fold it; it stays folded next time.
 
 **The queue** is grouped by repo, then target branch (`swift-format › main`). A list icon next to the branch means
@@ -106,8 +107,9 @@ Keep order is on for it. Each row shows:
 - Click a row to open the PR.
 - The merge pill (**Squash / Merge / Rebase**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
   Click it to switch to the next method the repo allows.
-- Drag a row onto another row of the same branch to take its place.
-- Hover also shows **⧉** to copy the PR number and **✕** to remove. **Undo** (⌘Z) brings it back for a few seconds.
+- Drag a row up or down to reorder it among the PRs into the same branch.
+- Hover also shows **⧉** to copy the PR number and **✕** to remove. ⌘Z brings back what you removed,
+  one at a time, until you close the panel.
 - Right-click a row for everything it can do: open, copy, merge method, move, remove.
 - Keyboard: **↑ ↓** pick a row, **Return** opens it, **⌫** removes it, **⌘↑ ⌘↓** move it. Rows work with VoiceOver too.
 

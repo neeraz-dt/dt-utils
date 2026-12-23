@@ -487,8 +487,14 @@ extension Queue {
         let q = await makeQueue(gh, 1, 2, 3)
         q.dismiss(q.entry(2)!)
         #expect(q.queued == ["#1 PR 1", "#3 PR 3"])
-        q.undoRemove(); q.undoRemove()
+        q.dismiss(q.entry(1)!)
+        q.undoRemove(); q.undoRemove(); q.undoRemove()   // both come back; a third does nothing
         #expect(q.queued == ["#1 PR 1", "#2 PR 2", "#3 PR 3"] && q.notice == nil)
+        q.dismiss(q.entry(2)!); q.forgetRemoved(); q.undoRemove()   // panel closed in between
+        #expect(q.queued == ["#1 PR 1", "#3 PR 3"])
+        q.dismiss(q.entry(1)!)
+        await q.add(url(1), check: false)   // added back by hand: nothing left to undo
+        #expect(q.notice == nil && q.queued == ["#3 PR 3", "#1 PR 1"])
     }
 
     // Any page of a PR is that PR; a second paste says so instead of adding it twice.

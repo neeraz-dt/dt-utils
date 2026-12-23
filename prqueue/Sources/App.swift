@@ -455,24 +455,40 @@ final class Queue {
         remove(e); tell(.merged, "Merged \(e.title)", e.url)
     }
 
-    // One line at the top of the panel for a few seconds: a removal you can undo, or a link that couldn't be added.
-    struct Notice { let id = UUID(); let text: String; var removed: (entry: Entry, at: Int)? = nil }
+    // Shown at the top of the panel for a moment: a removal, or a link that couldn't be added.
+    struct Notice { let id = UUID(); let text: String; var canUndo = false }
     private(set) var notice: Notice? { didSet { onChange() } }
-    private func show(_ n: Notice) {
-        notice = n
-        Task { try? await Task.sleep(for: .seconds(8)); if notice?.id == n.id { notice = nil } }
+    var holdNotice = false   // the pointer is on it
+    private func show(_ n: Notice, seconds: Double = 3) {
+        notice = n; holdNotice = false
+        Task {
+            repeat { try? await Task.sleep(for: .seconds(seconds)) } while holdNotice && notice?.id == n.id
+            if notice?.id == n.id { notice = nil }
+        }
     }
+
+    // Undo outlives the message: it goes back through every removal until the panel closes.
+    private var removed: [(entry: Entry, at: Int)] = []
+    func forgetRemoved() { removed = []; notice = nil }
 
     // Removed by hand: don't auto-add it again.
     func dismiss(_ e: Entry) {
         guard let at = entries.firstIndex(where: { $0.url == e.url }) else { return }
-        let removed = entries[at]
+        removed.append((entries[at], at))
         dismissed.insert(e.url); remove(e)
-        show(Notice(text: "Removed \(e.title)", removed: (removed, at)))
+        show(Notice(text: "Removed \(e.title)", canUndo: true))
+    }
+
+    // Added by hand: auto-add may track it again, and there's no removal left to undo.
+    private func addedAgain(_ url: String) {
+        dismissed.remove(url)
+        guard removed.contains(where: { $0.entry.url == url }) else { return }
+        removed.removeAll { $0.entry.url == url }
+        if notice?.canUndo == true { notice = nil }
     }
 
     func undoRemove() {
-        guard let r = notice?.removed else { return }
+        guard let r = removed.popLast() else { return }
         notice = nil
         dismissed.remove(r.entry.url)
         guard !entries.contains(where: { $0.url == r.entry.url }) else { return }
@@ -553,7 +569,7 @@ final class Queue {
     func add(_ pr: PRRef) async {
         guard let base = pr.baseRefName else { return await add(pr.url) }
         guard !entries.contains(where: { $0.url == pr.url }) else { return }
-        dismissed.remove(pr.url)   // added by hand: auto-add may track it again
+        addedAgain(pr.url)
         entries.append(Entry(url: pr.url, base: base, title: "#\(pr.number) \(pr.title)", review: pr.reviewDecision, ci: pr.ci))
         await tick()
     }
@@ -565,7 +581,7 @@ final class Queue {
         guard !adding.contains(url) else { return }
         if let e = entries.first(where: { $0.url == url }) { return show(Notice(text: "Already queued: \(e.title)")) }
         adding.append(url); defer { adding.removeAll { $0 == url } }
-        dismissed.remove(url)   // added by hand: auto-add may track it again
+        addedAgain(url)
         do {
             let i = try await view(url)
             guard !entries.contains(where: { $0.url == url }) else { return }   // added twice while gh was answering
@@ -573,7 +589,7 @@ final class Queue {
             adding.removeAll { $0 == url }
             if !hasRepo(repo) { repos.append(repo) }   // so Your PRs lists your PRs there too
             if check { await tick() }
-        } catch { addFailed("Can't add \(url): \(error.localizedDescription)") }
+        } catch { addFailed("Can't add \(repoName(repo)) #\(url.split(separator: "/").last ?? ""): \(error.localizedDescription)") }
     }
 
     // Links being looked up on GitHub: the panel shows a row for each.
@@ -581,7 +597,7 @@ final class Queue {
 
     // In the panel, and as a notification for when it's closed.
     private func addFailed(_ why: String) {
-        show(Notice(text: why)); notify(Note(kind: .problem, text: why))
+        show(Notice(text: why), seconds: 6); notify(Note(kind: .problem, text: why))
     }
 
     func move(_ url: String, onto e: Entry) { entries = moved(entries, url, onto: e.url); Task { await tick() } }
@@ -907,11 +923,12 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         return p
     }
 
-    // ↑ ↓ pick a row, Return opens it, ⌫ removes it, ⌘↑ ⌘↓ move it. (SwiftUI's keyboardShortcut ignores plain arrows here.)
+    // ↑ ↓ pick a row, Return opens it, ⌫ removes it, ⌘↑ ⌘↓ move it, ⌘Z undoes a removal. (SwiftUI's keyboardShortcut ignores plain arrows here.)
     private func rowKey(_ event: NSEvent) -> Bool {
         let rows = q.groups.flatMap(\.items)
         let k = rows.firstIndex { $0.url == selected }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if mods == .command, event.charactersIgnoringModifiers == "z" { q.undoRemove(); return true }
         switch (event.specialKey, mods) {
         case (.downArrow, []) where !rows.isEmpty: selected = rows[min((k ?? -1) + 1, rows.count - 1)].url
         case (.upArrow, []) where !rows.isEmpty: selected = rows[max((k ?? rows.count) - 1, 0)].url
@@ -967,6 +984,7 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
     func hidePanel() {
         guard isOpen else { return }   // orderOut also takes key focus away, which calls this again
         isOpen = false; settled = false
+        q.forgetRemoved()
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12
             panel.animator().alphaValue = 0
@@ -1034,6 +1052,10 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         if let e = q.entries.first(where: { $0.url == url }) { q.dismiss(e) }
     }
 
+    func togglePause() {
+        q.running.toggle()
+        if q.running { checkNow() }
+    }
     @objc func checkNow() { Task { await q.tick() } }
     // Asked here, not in applicationShouldTerminate: shutting down or updating must never wait for an answer.
     @objc func quit() {

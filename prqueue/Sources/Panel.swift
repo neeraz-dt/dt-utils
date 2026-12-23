@@ -18,7 +18,6 @@ struct PanelView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     banners
                     addBar
-                    notice
                     if showMine { mine }
                     queue
                     merged
@@ -57,15 +56,45 @@ struct PanelView: View {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 26, height: 26)
             VStack(alignment: .leading, spacing: 1) {
                 Text("PR Queue").font(.system(size: 13, weight: .semibold))
-                Text(statusLine).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                subtitle.font(.system(size: 11)).lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 8)
+            if q.started {   // before that, the Start banner explains what it does first
+                IconButton(symbol: q.running ? "pause.fill" : "play.fill", help: q.running ? "Pause the queue (⌘P)" : "Resume the queue (⌘P)",
+                           action: c.togglePause).keyboardShortcut("p")
+            }
             IconButton(symbol: "arrow.clockwise", help: "Refresh (⌘R)", action: c.checkNow).keyboardShortcut("r")
             IconButton(symbol: "gearshape", help: "Settings (⌘,)", action: c.openSetup).keyboardShortcut(",")
-            IconButton(symbol: "power", help: "Quit (⌘Q)", action: c.quit).keyboardShortcut("q")
-            Button("", action: c.hidePanel).keyboardShortcut(.cancelAction).frame(width: 0).opacity(0).accessibilityHidden(true)   // Esc closes
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
+        .background {   // keys without a visible button; not in the row, where they'd take up spacing
+            Group {
+                Button("", action: c.hidePanel).keyboardShortcut(.cancelAction)
+                Button("", action: c.quit).keyboardShortcut("q")
+            }
+            .opacity(0).accessibilityHidden(true)
+        }
+    }
+
+    // Usually the status line. For a moment after a removal or a failed paste, what happened: here it covers
+    // nothing and moves nothing.
+    @ViewBuilder private var subtitle: some View {
+        if let n = q.notice {
+            HStack(spacing: 6) {
+                Text(n.text).foregroundStyle(n.canUndo ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange)).help(n.text)
+                if n.canUndo {
+                    Button(action: q.undoRemove) {
+                        HStack(spacing: 3) { Text("Undo").fontWeight(.semibold); Text("⌘Z").foregroundStyle(.secondary) }
+                            .padding(.vertical, 6).contentShape(Rectangle())   // easier to hit than the text
+                    }
+                    .buttonStyle(.plain).padding(.vertical, -6).fixedSize()
+                }
+            }
+            .onHover { q.holdNotice = $0 }
+            .transition(.opacity)
+        } else {
+            Text(statusLine).foregroundStyle(.secondary).transition(.opacity)
+        }
     }
 
     // Who gh acts as, and when GitHub was last checked.
@@ -99,7 +128,7 @@ struct PanelView: View {
             }
         } else if !q.running {
             Banner(symbol: "pause.circle.fill", color: .orange, title: "Paused", detail: "Checking, but not updating or merging.") {
-                Button("Resume") { q.running = true; c.checkNow() }.controlSize(.small)
+                Button("Resume", action: c.togglePause).controlSize(.small)
             }
         }
         if let u = c.update {
@@ -118,20 +147,6 @@ struct PanelView: View {
                 .help("Adds the PR link on your clipboard")
             PillButton(symbol: showMine ? "chevron.up" : "plus", title: "Your PRs", on: showMine) { showMine.toggle() }
             Spacer()
-        }
-    }
-
-    @ViewBuilder private var notice: some View {
-        if let n = q.notice {
-            HStack(spacing: 8) {
-                Text(n.text).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
-                Spacer(minLength: 8)
-                if n.removed != nil {
-                    Button("Undo", action: q.undoRemove).keyboardShortcut("z").controlSize(.small).help("Undo (⌘Z)")
-                }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Theme.cardShape.fill(Theme.card))
         }
     }
 
@@ -196,12 +211,7 @@ struct PanelView: View {
                     Text("\(g.items.count)").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary).monospacedDigit()
                 }
                 .padding(.horizontal, 4)
-                Card {
-                    ForEach(Array(g.items.enumerated()), id: \.element.url) { n, e in
-                        QueueRow(e: e, c: c)
-                        if n < g.items.count - 1 { Divider().padding(.leading, 40) }
-                    }
-                }
+                Card { ReorderableRows(items: g.items, c: c, motion: motion) }
             }
         }
     }
@@ -261,11 +271,76 @@ func splitTitle(_ title: String) -> (number: String, text: String) {
     return (String(t[..<space]), String(t[t.index(after: space)...]))
 }
 
+// Where a dragged row would land: it passes a neighbor once it covers half of it.
+func dropIndex(_ heights: [CGFloat], from: Int, by dy: CGFloat) -> Int {
+    var k = from, passed: CGFloat = 0
+    let step = dy > 0 ? 1 : -1
+    while heights.indices.contains(k + step), abs(dy) > passed + heights[k + step] / 2 {
+        k += step; passed += heights[k]
+    }
+    return k
+}
+
+// PRs into one branch. Drag a row and it follows the pointer while the others make room.
+// Not .draggable: that drags a copy, and the list only changes, all at once, on drop.
+// ponytail: doesn't scroll a long list while dragging; ⌘↑ ⌘↓ do.
+struct ReorderableRows: View {
+    let items: [Entry]
+    let c: MenuController
+    let motion: Animation?
+    @State private var heights: [String: CGFloat] = [:]
+    @State private var dragged: String?
+    @State private var dy: CGFloat = 0
+
+    var body: some View {
+        let hs = items.map { heights[$0.url] ?? 0 }
+        let from = items.firstIndex { $0.url == dragged }
+        let to = from.map { dropIndex(hs, from: $0, by: dy) }
+        ForEach(Array(items.enumerated()), id: \.element.url) { n, e in
+            let mine = n == from
+            QueueRow(e: e, c: c)
+                .background { if mine { RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.regularMaterial).shadow(color: .black.opacity(0.3), radius: 8, y: 3) } }
+                .overlay(alignment: .bottom) { if n < items.count - 1 { Divider().padding(.leading, 40).opacity(from == nil ? 1 : 0) } }
+                .background(GeometryReader { g in Color.clear.onChange(of: g.size.height, initial: true) { heights[e.url] = $1 } })
+                .offset(y: mine ? dy : shift(n, from, to, hs))
+                .animation(mine ? nil : motion, value: to)
+                .zIndex(mine ? 1 : 0)
+                .allowsHitTesting(from == nil || mine)
+                .gesture(drag(e, n, hs))
+        }
+    }
+
+    // How far row n steps aside.
+    private func shift(_ n: Int, _ from: Int?, _ to: Int?, _ hs: [CGFloat]) -> CGFloat {
+        guard let from, let to else { return 0 }
+        if n > from && n <= to { return -hs[from] }
+        if n < from && n >= to { return hs[from] }
+        return 0
+    }
+
+    private func drag(_ e: Entry, _ n: Int, _ hs: [CGFloat]) -> some Gesture {
+        // .global: the row moves under the pointer, so its own coordinates would make it jitter.
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .onChanged { g in
+                guard items.count > 1 else { return }
+                dragged = e.url
+                dy = min(max(g.translation.height, -hs[..<n].reduce(0, +)), hs[(n + 1)...].reduce(0, +))   // stay in the card
+            }
+            .onEnded { _ in
+                guard dragged == e.url else { return }
+                let to = dropIndex(hs, from: n, by: dy)
+                withAnimation(motion) {
+                    if to != n { c.q.move(e.url, onto: items[to]) }
+                    dragged = nil; dy = 0
+                }
+            }
+    }
+}
+
 struct QueueRow: View {
     let e: Entry
     @ObservedObject var c: MenuController   // observed: a row also shows things that aren't in its entry, like being picked
     @State private var hover = false
-    @State private var dropOver = false
 
     // Only when a person has to look. Not while gh itself is broken: the banner covers that.
     private var why: String? { c.q.ghProblem == nil ? reason(e) : nil }
@@ -275,17 +350,9 @@ struct QueueRow: View {
         row
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(picked ? 0.14 : hover ? 0.06 : 0)).padding(3))
-        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.a, lineWidth: 2).padding(3).opacity(dropOver ? 1 : 0))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { c.open(e.url) }
-        // Drag a row onto another in its line to take its place. Text from elsewhere (a PR link) is added.
-        .draggable(e.url)
-        .dropDestination(for: String.self) { items, _ in
-            guard let s = items.first else { return false }
-            if c.q.entries.contains(where: { $0.url == s }) { c.q.move(s, onto: e) } else { Task { await c.q.add(s) } }
-            return true
-        } isTargeted: { dropOver = $0 }
         .help(helpText)
         .contextMenu { menu }
         .accessibilityElement(children: .ignore)
@@ -390,11 +457,8 @@ struct MineRow: View {
             .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
             .accessibilityAction { c.open(pr.url) }
             Spacer()
-            if queued {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(.green)
-                    .frame(width: AddButton.width).help("Queued")
-            } else {
-                AddButton { Task { await c.q.add(pr) } }
+            QueueToggle(queued: queued) {
+                if let e = c.q.entries.first(where: { $0.url == pr.url }) { c.q.dismiss(e) } else { Task { await c.q.add(pr) } }
             }
         }
         .padding(.leading, 10)
@@ -407,20 +471,29 @@ struct MineRow: View {
 }
 
 // Fills the row's right end: a click that misses it would open the PR instead.
-struct AddButton: View {
-    static let width: CGFloat = 48
+// + adds, the tick removes. The tick turns into a minus when you point at it.
+struct QueueToggle: View {
+    let queued: Bool
     let action: () -> Void
     @State private var hover = false
+    @State private var lastClick = Date.distantPast
     var body: some View {
-        Button(action: action) {
-            Image(systemName: "plus.circle.fill").font(.system(size: 20))
-                .foregroundStyle(hover ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                .frame(width: Self.width).frame(maxHeight: .infinity)
+        Button {
+            // A double-click must not add and then remove.
+            guard Date().timeIntervalSince(lastClick) > NSEvent.doubleClickInterval else { return }
+            lastClick = Date()
+            hover = false   // show the plain tick or plus until the pointer comes back
+            action()
+        } label: {
+            Image(systemName: queued ? (hover ? "minus.circle.fill" : "checkmark.circle.fill") : "plus.circle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(queued ? AnyShapeStyle(hover ? Color.red : .green) : hover ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .frame(width: 48).frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help("Add to queue").accessibilityLabel("Add to queue")
+        .help(queued ? "Queued. Click to remove" : "Add to queue").accessibilityLabel(queued ? "Remove from queue" : "Add to queue")
     }
 }
 

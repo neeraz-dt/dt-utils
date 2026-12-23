@@ -1,4 +1,5 @@
 import Testing
+import Foundation
 @testable import PRQueue
 
 // The pure rules: decide (what a PR needs), pick (which PR per branch), ciOf (required CI), moved (reorder).
@@ -68,4 +69,11 @@ import Testing
     #expect(ciOf([newPass, oldFail], required: ["title"]) == "pass")   // order in the list doesn't matter
     let newFail = PRInfo.Check(status: "COMPLETED", conclusion: "FAILURE", state: nil, name: "title", startedAt: "2026-11-23T08:00:00Z")
     #expect(ciOf([oldFail, newPass, newFail], required: ["title"]) == "fail")
+}
+
+@Test func dropIndexes() {
+    let h: [CGFloat] = [40, 60, 40]
+    #expect(dropIndex(h, from: 0, by: 29) == 0 && dropIndex(h, from: 0, by: 31) == 1)
+    #expect(dropIndex(h, from: 0, by: 81) == 2 && dropIndex(h, from: 0, by: 999) == 2)
+    #expect(dropIndex(h, from: 2, by: -31) == 1 && dropIndex(h, from: 2, by: -999) == 0)
 }
