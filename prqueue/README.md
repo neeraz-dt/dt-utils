@@ -14,7 +14,8 @@ It uses the `gh` CLI and your existing `gh` login, so every update and merge is 
 - **Queue across repos.** PRs are grouped by repo, then target branch, each with CI, review and who approved.
 - **Merges for you.** Keeps PRs up to date with their branch, waits for required CI and approval, then merges, one
   PR per branch at a time.
-- **Squash or merge commit**, with a default and a per-PR switch (the pill on the row).
+- **Squash, merge commit or rebase**, with a default and a per-PR switch (the pill on the row).
+- **Works with GitHub's merge queue** on branches that use one.
 - **Drag to reorder**, or turn on Keep order for a branch to merge strictly in list order.
 - **Notifications** with Open PR and Remove from queue buttons.
 - **Tells you when `gh` breaks**: one banner instead of a wall of errors.
@@ -47,6 +48,9 @@ xattr -dr com.apple.quarantine "/Applications/PR Queue.app"
 2. **Repos**: switch on the repos whose PRs you want listed. It suggests the ones you've opened PRs in lately.
 3. **Notifications**: click **Allow**.
 
+Then open the panel and click **Start**. Until you do, nothing is updated or merged. After that, every PR you queue is
+merged as you, without asking again, once it's approved and CI passes.
+
 Reopen it from the panel: the gear (⌘,), or `open -a "PR Queue" --args --settings` (add a pane name, such as
 `merging`, to open that pane).
 
@@ -74,6 +78,7 @@ Banners appear under it when something needs you:
 | --- | --- |
 | gh is logged out / gh isn't installed | Every `gh` call fails, so nothing updates or merges. Run the command it shows, then **Check again** |
 | Finish setup | No repos picked yet |
+| Ready to merge for you | New install: nothing merges until you click **Start** |
 | Paused | Running is off (Settings → General). **Resume** turns it back on |
 | PR Queue x.y is available | **Update** upgrades through Homebrew and relaunches |
 
@@ -83,6 +88,7 @@ Banners appear under it when something needs you:
 - **Paste PR link**: copy a PR link, then click. Or drag a link from the browser onto the panel. A link from a repo
   that isn't in your list adds that repo too.
 - **Your PRs**: your open PRs in your repos, by repo. Click **+** to queue one; queued ones show a green tick.
+  Click a repo's name to fold it; it stays folded next time.
 
 **The queue** is grouped by repo, then target branch (`swift-format › main`). A list icon next to the branch means
 Keep order is on for it. Each row shows:
@@ -98,8 +104,8 @@ Keep order is on for it. Each row shows:
   draft).
 - Hover a row for the reason, its status, how long CI has run, who approved and which checks failed.
 - Click a row to open the PR.
-- The merge pill (**Squash / Merge**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
-  Click it to switch how that PR merges.
+- The merge pill (**Squash / Merge / Rebase**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
+  Click it to switch to the next method the repo allows.
 - Drag a row onto another row of the same branch to take its place.
 - Hover also shows **⧉** to copy the PR number and **✕** to remove.
 
@@ -127,16 +133,23 @@ once GitHub no longer shows the reason.
 The merge uses `--match-head-commit`, so if someone pushes while the app is deciding, the merge is refused and
 checked again.
 
+**GitHub's merge queue**: on a branch that has one, the app puts the PR in GitHub's queue and keeps it listed until
+GitHub merges it. If GitHub drops it, the app tells you and doesn't put it back until there's a new commit.
+
+**When a merge fails** the app tries again on the next check, and tells you if it fails the same way twice.
+
 ## Settings
 
 <p align="center"><img src="docs/settings-merging.png" width="700" alt="Settings, Merging pane: default merge method and Keep order per branch"></p>
 
 | Pane | Setting | What it does |
 | --- | --- | --- |
-| General | Running | Off: keeps checking and showing status, but doesn't update or merge |
+| General | Running | On: updates and merges queued PRs as you, without asking. Off: only shows their status. Remembered after a restart |
 | General | Auto-add my approved PRs | Adds your open, approved, non-draft PRs. A PR you remove with ✕ isn't added again |
 | General | Start at login | Starts the app when you log in |
-| Merging | Default merge method | Squash (default) or Merge commit. Change one PR with the pill on its row (hover it) |
+| General | Theme | System (default) follows macOS; Light and Dark stay that way |
+| General | Dark theme, Light theme | How dark or how light each theme is, 0 to 90%. Defaults: 75% and 0% |
+| Merging | Default merge method | Squash (default), Merge commit or Rebase. A repo that doesn't allow it uses one it does. Change one PR with the pill on its row (hover it) |
 | Merging | Keep order | Per target branch. On: merges strictly in list order. Off (default): whichever approved PR is ready first. Lists branches with PRs queued |
 | Repos | Repos | The repos **Your PRs** lists |
 | Notifications | Tell me when | One switch per kind: approved, merged, paused, blocked, auto-added |

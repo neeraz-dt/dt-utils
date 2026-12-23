@@ -6,12 +6,12 @@ struct PanelView: View {
     @State private var showMine = false
     @State private var showMerged = false
     @State private var contentHeight: CGFloat = 0
+    @State private var headerHeight: CGFloat = 0
     private var q: Queue { c.q }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1)
+            header.background(GeometryReader { g in Color.clear.onChange(of: g.size.height, initial: true) { headerHeight = $1 } })
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     banners
@@ -20,7 +20,7 @@ struct PanelView: View {
                     queue
                     merged
                 }
-                .padding(12)
+                .padding([.horizontal, .bottom], 12)
                 .dropDestination(for: String.self) { items, _ in
                     guard let s = items.first else { return false }
                     Task { await q.add(s) }
@@ -28,15 +28,20 @@ struct PanelView: View {
                 }
                 .background(GeometryReader { g in Color.clear.preference(key: HeightKey.self, value: g.size.height) })
             }
-            .frame(height: min(contentHeight, 560))
-            .onPreferenceChange(HeightKey.self) { contentHeight = $0 }
+            .modifier(AnimatedHeight(height: min(contentHeight, 560)) { c.contentResized(headerHeight + $0) })
+            .onPreferenceChange(HeightKey.self) { h in
+                withAnimation(c.settled ? .snappy(duration: 0.2) : nil) { contentHeight = h }
+            }
         }
         .frame(width: 420)
-        .background(Blur(material: .popover))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .background(Theme.panel(q))
+        .background(Glass())
+        .clipShape(Theme.panelShape)
         .animation(.snappy(duration: 0.2), value: showMine)
         .animation(.snappy(duration: 0.2), value: showMerged)
+        .animation(.snappy(duration: 0.2), value: q.foldedRepos)
+        .animation(.snappy(duration: 0.2), value: q.entries.map(\.url))
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: Header
@@ -79,7 +84,14 @@ struct PanelView: View {
                 Button("Open Settings", action: c.openSetup).controlSize(.small).buttonStyle(.borderedProminent)
             }
         }
-        if !q.running {
+        if !q.started {
+            if !q.repos.isEmpty {
+                Banner(symbol: "arrow.triangle.merge", color: Brand.a, title: "Ready to merge for you",
+                       detail: "Queued PRs get updated and merged as \(q.login ?? "you"), without asking again, once they're approved and CI passes.") {
+                    Button("Start") { q.running = true; c.checkNow() }.controlSize(.small).buttonStyle(.borderedProminent)
+                }
+            }
+        } else if !q.running {
             Banner(symbol: "pause.circle.fill", color: .orange, title: "Paused", detail: "Checking, but not updating or merging.") {
                 Button("Resume") { q.running = true; c.checkNow() }.controlSize(.small)
             }
@@ -113,9 +125,13 @@ struct PanelView: View {
                 GreyNote(text: q.browseLoaded ? "No open PRs in your repos." : "Loading…")
             }
             ForEach(q.repos.filter { r in q.mine.contains { $0.repo.lowercased() == r.lowercased() } }, id: \.self) { r in
-                SectionLabel(text: repoName(r))
-                ForEach(q.mine.filter { $0.repo.lowercased() == r.lowercased() }, id: \.url) { pr in
-                    MineRow(pr: pr, queued: queued.contains(pr.url), c: c)
+                let prs = q.mine.filter { $0.repo.lowercased() == r.lowercased() }
+                let folded = q.foldedRepos.contains(r)
+                RepoFold(name: repoName(r), count: prs.count, folded: folded) {
+                    if folded { q.foldedRepos.remove(r) } else { q.foldedRepos.insert(r) }
+                }
+                if !folded {
+                    ForEach(prs, id: \.url) { pr in MineRow(pr: pr, queued: queued.contains(pr.url), c: c) }
                 }
             }
         }
@@ -189,6 +205,19 @@ struct PanelView: View {
     }
 }
 
+// A fixed height that reports every step of its animation. (A GeometryReader only sees the final one.)
+private struct AnimatedHeight: ViewModifier, Animatable {
+    var height: CGFloat
+    let onStep: (CGFloat) -> Void
+    var animatableData: CGFloat {
+        get { height }
+        set { height = newValue }
+    }
+    func body(content: Content) -> some View {
+        content.frame(height: height).onChange(of: height) { onStep($1) }
+    }
+}
+
 private struct HeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
@@ -212,7 +241,7 @@ struct QueueRow: View {
     // ⚠ only when a person has to look; the reason is in the hover text. Not while gh itself is broken:
     // the banner covers that.
     private var needsLook: Bool {
-        c.q.ghProblem == nil && ["conflict", "draft", "closed", "error", "blocked: unknown"].contains { e.status.hasPrefix($0) }
+        c.q.ghProblem == nil && ["conflict", "draft", "closed", "error", "blocked: unknown", "dropped"].contains { e.status.hasPrefix($0) }
     }
 
     var body: some View {
@@ -253,7 +282,7 @@ struct QueueRow: View {
                 }
                 Text(t.number).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
             }
-            if hover || e.mergeMethod != nil { MethodPill(e: e, q: c.q) }
+            if hover || c.q.method(e) != c.q.mergeMethod { MethodPill(e: e, q: c.q) }
         }
     }
 
@@ -273,15 +302,15 @@ struct QueueRow: View {
     }
 }
 
-// Click to flip this PR between squash and merge commit. Tinted when it differs from the default.
+// Click to switch this PR to the next merge method its repo allows. Tinted when it differs from the default.
 struct MethodPill: View {
     let e: Entry
     let q: Queue
     var body: some View {
-        let how = e.mergeMethod ?? q.mergeMethod
-        let custom = e.mergeMethod != nil
-        Button { q.toggleMergeMethod(e) } label: {
-            Text(how == .squash ? "Squash" : "Merge")
+        let how = q.method(e)
+        let custom = how != q.mergeMethod
+        Button { q.nextMethod(e) } label: {
+            Text(how.short)
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(custom ? Color.white : Color.secondary)
                 .padding(.horizontal, 8).padding(.vertical, 3)
@@ -308,16 +337,36 @@ struct MineRow: View {
             }
             Spacer()
             if queued {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).help("Queued")
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(.green)
+                    .frame(width: AddButton.width).help("Queued")
             } else {
-                RowIcon(symbol: "plus.circle.fill", help: "Add to queue") { Task { await c.q.add(pr.url) } }
+                AddButton { Task { await c.q.add(pr) } }
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.leading, 10)
+        .frame(height: 44)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(hover ? 0.06 : 0)).padding(2))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { c.open(pr.url) }
+    }
+}
+
+// Fills the row's right end: a click that misses it would open the PR instead.
+struct AddButton: View {
+    static let width: CGFloat = 48
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "plus.circle.fill").font(.system(size: 20))
+                .foregroundStyle(hover ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .frame(width: Self.width).frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help("Add to queue").accessibilityLabel("Add to queue")
     }
 }
 
@@ -373,6 +422,34 @@ struct StatusMarks: View {
     private var ciText: String { ["pass": "passed", "fail": "failed", "pending": "running"][ci ?? "?"] ?? "unknown" }
 }
 
+// MARK: - Look
+
+// Same look as the ytm-menubar popup: borderless cards on Liquid Glass, near black in dark mode.
+enum Theme {
+    static let panelShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+    static let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    static let card = pair(light: .white.withAlphaComponent(0.55), dark: .white.withAlphaComponent(0.08))
+    // Painted over the glass, which is mid-grey in dark mode; its own tint is only a hint and can't go this dark.
+    @MainActor static func panel(_ q: Queue) -> Color {
+        pair(light: .white.withAlphaComponent(q.lightness), dark: .black.withAlphaComponent(q.darkness))
+    }
+
+    private static func pair(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
+    }
+}
+
+// Liquid Glass on macOS 26 and later, a blur before that.
+struct Glass: View {
+    var body: some View {
+        if #available(macOS 26, *) {
+            Color.clear.glassEffect(.regular, in: Theme.panelShape)
+        } else {
+            Blur(material: .popover)
+        }
+    }
+}
+
 // MARK: - Small parts
 
 struct Card<Content: View>: View {
@@ -380,8 +457,7 @@ struct Card<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content }
             .padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5))
+            .background(Theme.cardShape.fill(Theme.card))
     }
 }
 
@@ -399,8 +475,7 @@ struct Banner<Trailing: View>: View {
             trailing
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(color.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(color.opacity(0.25), lineWidth: 0.5))
+        .background(Theme.cardShape.fill(color.opacity(0.14)))
     }
 }
 
@@ -452,11 +527,26 @@ struct RowIcon: View {
     }
 }
 
-struct SectionLabel: View {
-    let text: String
+// A repo's heading in Your PRs. Click anywhere on it to fold or unfold its PRs.
+struct RepoFold: View {
+    let name: String, count: Int, folded: Bool
+    let action: () -> Void
+    @State private var hover = false
     var body: some View {
-        Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(folded ? 0 : 90))
+                Text(name).font(.system(size: 11, weight: .semibold)).foregroundStyle(hover ? .primary : .secondary)
+                Spacer()
+                Text("\(count)").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary).monospacedDigit()
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .accessibilityValue(folded ? "Collapsed" : "Expanded")
     }
 }
 

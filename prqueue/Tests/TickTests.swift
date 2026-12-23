@@ -25,6 +25,9 @@ struct GHError: LocalizedError {
     var mergeError: String?        // gh pr merge fails with this
     var onMerge: () -> Void = {}
     var viewError: String?         // gh pr view fails with this
+    var onView: () -> Void = {}
+    var mergeQueue = Queue.MergeQueue()
+    var allowed = [true, true, true]   // squash, merge commit, rebase
 
     func pr(_ n: Int, _ mergeState: String, base: String = "main", state: String = "OPEN",
             review: String? = "APPROVED", checks: [PRInfo.Check] = [buildOK], repo: String = "o/r") {
@@ -37,6 +40,7 @@ struct GHError: LocalizedError {
         let n = a.count > 2 ? String(a[2].split(separator: "/").last ?? "") : ""
         switch (a[0], a[1]) {
         case ("pr", "view"):
+            onView()
             guard let p = prs[a[2]] else { throw GHError(viewError ?? "no such PR") }
             return try JSONEncoder().encode(p)
         case ("pr", "list"): return Data((a[3] == "o/r" ? mine : "[]").utf8)   // -R <repo>
@@ -48,7 +52,11 @@ struct GHError: LocalizedError {
             #expect(Array(a.suffix(2)) == ["--match-head-commit", prs[a[2]]!.headRefOid])
             did.append(a[3] == "--squash" ? "merge \(n)" : "merge \(n) \(a[3])"); onMerge()
             if let e = mergeError { throw GHError(e) }
-            prs[a[2]]!.state = "MERGED"
+            if mergeQueue.isMergeQueueEnabled { mergeQueue.isInMergeQueue = true } else { prs[a[2]]!.state = "MERGED" }
+        case ("api", "graphql") where viewError != nil: throw GHError(viewError!)
+        case ("api", "graphql") where a[3].hasPrefix("u="): return try JSONEncoder().encode(mergeQueue)
+        case ("api", "graphql"):
+            return Data(#"{"squashMergeAllowed":\#(allowed[0]),"mergeCommitAllowed":\#(allowed[1]),"rebaseMergeAllowed":\#(allowed[2])}"#.utf8)
         case ("api", "user"): return Data("me\n".utf8)
         case ("api", let path):   // repos/o/r/branches/B or repos/o/r/rules/branches/B
             guard let names = required[String(path.split(separator: "/").last!)] else { throw GHError("HTTP 502") }
@@ -319,8 +327,8 @@ extension Queue {
         gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN", base: "pre"); gh.pr(3, "CLEAN", base: "x")
         gh.required["x"] = ["Build"]
         let q = await makeQueue(gh, 1, 2, 3)
-        q.toggleMergeMethod(q.entry(2)!)
-        q.toggleMergeMethod(q.entry(3)!); q.toggleMergeMethod(q.entry(3)!)
+        q.nextMethod(q.entry(2)!)
+        for _ in 1...3 { q.nextMethod(q.entry(3)!) }   // all the way round
         #expect(q.entry(2)?.mergeMethod == .merge && q.entry(3)?.mergeMethod == nil)
         await q.tick()
         #expect(gh.did.sorted() == ["merge 1", "merge 2 --merge", "merge 3"])
@@ -388,6 +396,101 @@ extension Queue {
         _ = await makeQueue(gh, 2, 1, dir: dir)
         let again = await makeQueue(gh, dir: dir)
         #expect(again.queued == ["#2 PR 2", "#1 PR 1"])
+    }
+
+    // + in Your PRs, clicked while a check is running: shown at once, no error mark, and checked right after.
+    @Test func addFromListDuringCheck() async throws {
+        gh.pr(1, "BLOCKED"); gh.pr(2, "CLEAN")
+        let q = await makeQueue(gh, 1)
+        let ref = try JSONDecoder().decode(PRRef.self, from: Data(
+            #"{"url":"\#(url(2))","number":2,"title":"PR 2","isDraft":false,"baseRefName":"main","reviewDecision":"APPROVED"}"#.utf8))
+        var seen: [String] = []
+        q.onChange = { if let s = q.entry(2)?.status { seen.append(s) } }
+        gh.onView = { [gh] in
+            gh.onView = {}
+            Task { await q.add(ref); await q.add(ref) }   // twice: still one row
+        }
+        await q.tick()
+        #expect(seen.first == "queued" && !seen.contains { $0.hasPrefix("error") })
+        #expect(gh.did == ["merge 2"])
+        #expect(q.queued == ["#1 PR 1"])
+    }
+
+    // GitHub's own merge queue: `gh pr merge` only puts the PR in line, so it stays listed until it's really merged.
+    @Test func githubMergeQueue() async {
+        gh.pr(1, "CLEAN"); gh.mergeQueue.isMergeQueueEnabled = true
+        let q = await makeQueue(gh, 1)
+        await q.tick(); await q.tick()
+        #expect(gh.did == ["merge 1"] && q.merged.isEmpty)
+        #expect(q.entry(1)?.status == "in GitHub's merge queue")
+        gh.prs[url(1)]!.state = "MERGED"
+        await q.tick()
+        #expect(q.entries.isEmpty && q.merged.first?.byApp == true)
+    }
+
+    // Dropped from it: not put back until there's a new commit, and told once.
+    @Test func githubMergeQueueDrops() async {
+        gh.pr(1, "CLEAN"); gh.mergeQueue.isMergeQueueEnabled = true
+        let q = await makeQueue(gh, 1)
+        await q.tick()
+        gh.mergeQueue.isInMergeQueue = false
+        await q.tick(); await q.tick(); await q.tick()
+        #expect(gh.did == ["merge 1"])
+        #expect(gh.notes.filter { $0.contains("dropped") }.count == 1)
+        gh.prs[url(1)]!.headRefOid = "fixed"
+        await q.tick()
+        #expect(gh.did == ["merge 1", "merge 1"])
+    }
+
+    // The default is squash; a repo without it uses what it does allow, and only that is offered.
+    @Test func methodRepoAllows() async {
+        gh.pr(1, "BLOCKED"); gh.allowed = [false, false, true]
+        let q = await makeQueue(gh, 1)
+        await q.tick()
+        q.nextMethod(q.entry(1)!)
+        #expect(q.method(q.entry(1)!) == .rebase)
+        gh.pr(1, "CLEAN")
+        await q.tick()
+        #expect(gh.did == ["merge 1 --rebase"])
+    }
+
+    @Test func tellsOnceWhenMergeKeepsFailing() async {
+        gh.pr(1, "CLEAN"); gh.mergeError = "no permission"
+        let q = await makeQueue(gh, 1)
+        await q.tick()
+        #expect(gh.notes.isEmpty)   // could be brief
+        await q.tick(); await q.tick()
+        #expect(gh.notes == ["Can't merge #1 PR 1: no permission"])
+    }
+
+    // New install: nothing merges until Start. Turning Running off is remembered; older builds' users keep running.
+    @Test func runningSurvivesRestart() async {
+        gh.pr(1, "CLEAN")
+        let name = UUID().uuidString, d = UserDefaults(suiteName: name)!
+        defer { d.removePersistentDomain(forName: name) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        func launch() -> Queue { Queue(dir: dir, defaults: d, gh: { [gh] in try await gh.run($0) }, notify: { _ in }) }
+        var q = launch()
+        await q.add(url(1))
+        #expect(!q.running && !q.started && gh.did.isEmpty)
+        q = launch()   // has a repo and a PR now, but Start was never pressed
+        #expect(!q.running && !q.started)
+        q.running = true; q.running = false
+        q = launch()
+        #expect(!q.running && q.started)
+        d.removeObject(forKey: "running"); d.removeObject(forKey: "started")
+        #expect(launch().running)
+    }
+
+    @Test func lookSurvivesRestart() {
+        let name = UUID().uuidString, d = UserDefaults(suiteName: name)!
+        defer { d.removePersistentDomain(forName: name) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        let q = Queue(dir: dir, defaults: d, gh: { _ in Data() }, notify: { _ in })
+        #expect(q.theme == .system && q.darkness == 0.75 && q.lightness == 0)
+        q.theme = .dark; q.darkness = 0; q.lightness = 0.4; q.foldedRepos = ["a/b"]   // 0 must not read back as unset
+        let again = Queue(dir: dir, defaults: d, gh: { _ in Data() }, notify: { _ in })
+        #expect(again.theme == .dark && again.darkness == 0 && again.lightness == 0.4 && again.foldedRepos == ["a/b"])
     }
 
     // Adds my approved, non-draft PRs; one removed by hand isn't added back.

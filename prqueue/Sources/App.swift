@@ -241,15 +241,28 @@ struct Entry: Codable {
     var failedChecks: [String]?
     var ciSince: Date?         // earliest start among checks still running
     var mergeMethod: MergeMethod?   // nil: the default from Settings
+    var mergeQueueHead: String?     // the commit we put in GitHub's own merge queue
 
     var repo: String { repoOf(url) ?? "" }
     // PRs merge one at a time per target branch. `main` in two repos are two separate lines.
     var branchKey: String { "\(repo.lowercased())|\(base)" }
 }
 
+enum ThemeChoice: String, CaseIterable {
+    case system, light, dark
+    var appearance: NSAppearance? {   // nil: follow macOS
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 enum MergeMethod: String, Codable, CaseIterable {
-    case squash, merge
-    var label: String { self == .squash ? "Squash" : "Merge commit" }
+    case squash, merge, rebase
+    var label: String { self == .merge ? "Merge commit" : short }
+    var short: String { rawValue.capitalized }
 }
 
 struct Merged: Codable {
@@ -292,7 +305,15 @@ func moved(_ list: [Entry], _ url: String, onto target: String) -> [Entry] {
 final class Queue {
     var onChange: () -> Void = {}
     var entries: [Entry] = [] { didSet { save(); onChange() } }
-    var running = true { didSet { onChange() } }
+    var running = true {
+        didSet {
+            defaults.set(running, forKey: "running")
+            if running && !started { started = true; defaults.set(true, forKey: "started") }
+            onChange()
+        }
+    }
+    // false on a new install until you press Start: nothing merges before you've been told that it will.
+    private(set) var started = true
     // Branches (Entry.branchKey) that merge strictly in list order. Others: whichever approved PR is ready first.
     var keepOrder: Set<String> = [] {
         didSet { defaults.set(Array(keepOrder), forKey: "keepOrderBranches"); onChange() }
@@ -300,6 +321,17 @@ final class Queue {
     // How PRs merge unless a PR says otherwise (Entry.mergeMethod).
     var mergeMethod = MergeMethod.squash {
         didSet { defaults.set(mergeMethod.rawValue, forKey: "mergeMethod"); onChange() }
+    }
+    // Settings → General → Theme. MenuController applies it.
+    var theme = ThemeChoice.system {
+        didSet { defaults.set(theme.rawValue, forKey: "theme"); onChange() }
+    }
+    // How much black (dark mode) or white (light mode) is painted over the glass, 0 to 0.9.
+    var darkness = 0.75 {
+        didSet { defaults.set(darkness, forKey: "darkness"); onChange() }
+    }
+    var lightness = 0.0 {
+        didSet { defaults.set(lightness, forKey: "lightness"); onChange() }
     }
     // PRQUEUE_DIR: a separate queue to try things on, without touching your real one.
     nonisolated static let appDir = ProcessInfo.processInfo.environment["PRQUEUE_DIR"].map { URL(fileURLWithPath: $0) }
@@ -331,6 +363,11 @@ final class Queue {
         didSet { defaults.set(Array(mutedNotes), forKey: "mutedNotes"); onChange() }
     }
 
+    // Repos folded in the panel's Your PRs list.
+    var foldedRepos: Set<String> = [] {
+        didSet { defaults.set(Array(foldedRepos), forKey: "foldedRepos"); onChange() }
+    }
+
     private func tell(_ kind: NoteKind, _ text: String, _ url: String) {
         if mutedNotes.contains(kind.rawValue) { return }
         notify(Note(kind: kind, text: text, url: url))
@@ -355,15 +392,24 @@ final class Queue {
         autoAdd = defaults.bool(forKey: "autoAdd")
         dismissed = Set(defaults.stringArray(forKey: "dismissed") ?? [])
         mergeMethod = defaults.string(forKey: "mergeMethod").flatMap(MergeMethod.init) ?? .squash
+        theme = defaults.string(forKey: "theme").flatMap(ThemeChoice.init) ?? .system
+        darkness = defaults.object(forKey: "darkness") as? Double ?? darkness   // not double(forKey:): unset reads as 0
+        lightness = defaults.object(forKey: "lightness") as? Double ?? lightness
         entries = loadList(file, "queue")
         // Older builds had one Keep order switch for all branches: on → every branch queued now.
         mutedNotes = Set(defaults.stringArray(forKey: "mutedNotes") ?? [])
+        foldedRepos = Set(defaults.stringArray(forKey: "foldedRepos") ?? [])
         keepOrder = Set(defaults.stringArray(forKey: "keepOrderBranches")
             ?? (defaults.bool(forKey: "keepOrder") ? entries.map(\.branchKey) : []))
         // Older builds kept one repo under "repo", or used DrivetrainAi/tesseract when unset: carry over
         // the saved one, else the repos of PRs already queued.
         repos = defaults.stringArray(forKey: "repos") ?? defaults.string(forKey: "repo").map { [$0] }
             ?? entries.map(\.repo).reduce(into: []) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } }
+        // Builds before 1.4 didn't save these and were always running.
+        let usedBefore = !repos.isEmpty || !entries.isEmpty
+        started = defaults.object(forKey: "started") as? Bool ?? usedBefore
+        running = defaults.object(forKey: "running") as? Bool ?? usedBefore
+        defaults.set(started, forKey: "started"); defaults.set(running, forKey: "running")
         merged = loadList(mergedFile, "merge history").filter { Date().timeIntervalSince($0.at) < 30 * 86400 }
     }
 
@@ -455,6 +501,15 @@ final class Queue {
         return prs
     }
 
+    // From Your PRs: that list already has what the row shows, so it goes in at once and the check follows.
+    func add(_ pr: PRRef) async {
+        guard let base = pr.baseRefName else { return await add(pr.url) }
+        guard !entries.contains(where: { $0.url == pr.url }) else { return }
+        dismissed.remove(pr.url)   // added by hand: auto-add may track it again
+        entries.append(Entry(url: pr.url, base: base, title: "#\(pr.number) \(pr.title)", review: pr.reviewDecision, ci: pr.ci))
+        await tick()
+    }
+
     func add(_ raw: String, check: Bool = true) async {
         let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty, !entries.contains(where: { $0.url == url }) else { return }
@@ -462,6 +517,7 @@ final class Queue {
         dismissed.remove(url)   // added by hand: auto-add may track it again
         do {
             let i = try await view(url)
+            guard !entries.contains(where: { $0.url == url }) else { return }   // added twice while gh was answering
             entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)"))
             if !hasRepo(repo) { repos.append(repo) }   // so Your PRs lists your PRs there too
             if check { await tick() }
@@ -472,10 +528,42 @@ final class Queue {
 
     func remove(_ e: Entry) { entries.removeAll { $0.url == e.url } }
 
-    // Flips one PR between squash and merge commit. Back to the default stores nil, so it follows later changes.
-    func toggleMergeMethod(_ e: Entry) {
-        let next: MergeMethod = (e.mergeMethod ?? mergeMethod) == .squash ? .merge : .squash
-        set(e.url) { $0.mergeMethod = next == mergeMethod ? nil : next }
+    // Merge methods each repo allows. A repo we couldn't read is missing: then all are offered.
+    private var allowedCache: [String: (methods: [MergeMethod], at: Date)] = [:]
+    func allowedMethods(_ repo: String) -> [MergeMethod] { allowedCache[repo.lowercased()]?.methods ?? MergeMethod.allCases }
+
+    // What this PR will merge with: its own choice or the default, unless the repo doesn't allow that.
+    func method(_ e: Entry) -> MergeMethod {
+        let want = e.mergeMethod ?? mergeMethod, allowed = allowedMethods(e.repo)
+        return allowed.contains(want) ? want : allowed[0]
+    }
+
+    // The default stores nil, so the PR follows later changes to it.
+    func setMethod(_ e: Entry, _ how: MergeMethod) { set(e.url) { $0.mergeMethod = how == mergeMethod ? nil : how } }
+
+    // Switches one PR to the next method its repo allows.
+    func nextMethod(_ e: Entry) {
+        let allowed = allowedMethods(e.repo), k = allowed.firstIndex(of: method(e)) ?? 0
+        setMethod(e, allowed[(k + 1) % allowed.count])
+    }
+
+    private func loadAllowedMethods(_ repo: String) async {
+        if let c = allowedCache[repo.lowercased()], Date().timeIntervalSince(c.at) < 600 { return }
+        struct R: Decodable { let squashMergeAllowed, mergeCommitAllowed, rebaseMergeAllowed: Bool }
+        let parts = repo.split(separator: "/")
+        guard parts.count == 2, let d = try? await gh(["api", "graphql", "-f", "o=\(parts[0])", "-f", "n=\(parts[1])", "-q", ".data.repository",
+            "-f", "query=query($o:String!,$n:String!){repository(owner:$o,name:$n){squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed}}"]),
+              let r = try? JSONDecoder().decode(R.self, from: d) else { return }
+        let methods = [(r.squashMergeAllowed, MergeMethod.squash), (r.mergeCommitAllowed, .merge), (r.rebaseMergeAllowed, .rebase)]
+            .filter(\.0).map(\.1)
+        if !methods.isEmpty { allowedCache[repo.lowercased()] = (methods, Date()) }
+    }
+
+    // GitHub's own merge queue. On a branch that has one, `gh pr merge` only puts the PR in line.
+    struct MergeQueue: Codable { var isInMergeQueue = false, isMergeQueueEnabled = false }
+    private func mergeQueue(_ url: String) async throws -> MergeQueue {
+        try JSONDecoder().decode(MergeQueue.self, from: try await gh(["api", "graphql", "-f", "u=\(url)", "-q", ".data.resource",
+            "-f", "query=query($u:URI!){resource(url:$u){... on PullRequest{isInMergeQueue isMergeQueueEnabled}}}"]))
     }
 
     private func set(_ url: String, _ f: (inout Entry) -> Void) {
@@ -515,13 +603,24 @@ final class Queue {
     // Approved + CI passed + still blocked: tell once, but only on the second check in a row,
     // since GitHub shows this for a moment right after another PR merges.
     private func setWait(_ e: Entry, _ why: String) {
-        let stuck = why.hasPrefix("blocked: unknown")
+        let stuck = why.hasPrefix("blocked: unknown") || why == droppedNote
         let prev = entries.first(where: { $0.url == e.url })
         if stuck, prev?.status == why, prev?.stuckNotified != true {
-            tell(.blocked, "Approved and CI passed, but merge is blocked: \(e.title)", e.url)
+            tell(.blocked, why == droppedNote ? "\(e.title): \(why)" : "Approved and CI passed, but merge is blocked: \(e.title)", e.url)
             set(e.url) { $0.stuckNotified = true }
         }
         set(e.url) { $0.status = why; if !stuck { $0.stuckNotified = nil } }
+    }
+    private let droppedNote = "dropped from GitHub's merge queue: push a fix, or remove it and add it again"
+
+    // Retried every check, since many failures are brief (network, a race with another merge). The same one twice
+    // in a row won't fix itself (no permission, a rule we don't know), so tell once.
+    private func setFailed(_ e: Entry, _ error: Error) {
+        let why = "error: \(error.localizedDescription.prefix(160))"
+        let prev = entries.first(where: { $0.url == e.url })
+        let tellNow = ghProblem == nil && prev?.status == why && prev?.stuckNotified != true
+        if tellNow { tell(.blocked, "Can't merge \(e.title): \(why.dropFirst(7))", e.url) }
+        set(e.url) { $0.status = why; if tellNow { $0.stuckNotified = true } }
     }
 
     // Refresh the dots on every PR, then act on at most one PR per base branch (see pick()).
@@ -529,8 +628,17 @@ final class Queue {
     func tick(mineMaxAge: TimeInterval = 120) async {
         guard !ticking else { return }
         ticking = true; defer { ticking = false }
+        await check(mineMaxAge: mineMaxAge)
+        // A PR added during that check wasn't looked at: go again now, not in a minute.
+        while entries.contains(where: { !asked.contains($0.url) }) { await check(mineMaxAge: 120) }
+    }
+
+    private var asked: Set<String> = []   // PRs the current check asked GitHub about
+
+    private func check(mineMaxAge: TimeInterval) async {
         await refreshMine(maxAge: mineMaxAge)
         if autoAdd { await autoAddMine() }
+        asked = Set(entries.map(\.url))
         // All queued PRs at once: ~1s total instead of ~1s per PR.
         let fetched = await withTaskGroup(of: (String, PRInfo?).self) { g in
             for e in entries { g.addTask { await (e.url, try? self.view(e.url)) } }
@@ -538,6 +646,7 @@ final class Queue {
             for await (url, i) in g { r[url] = i }
             return r
         }
+        for r in Set(entries.map(\.repo)) { await loadAllowedMethods(r) }
         var infos: [String: PRInfo] = [:]
         var unknownCI: Set<String> = []   // branches whose required checks couldn't be read this time
         for e in entries {
@@ -564,6 +673,7 @@ final class Queue {
         lastChecked = Date(); onChange()
         guard running else { return }
         for (key, group) in Dictionary(grouping: entries.filter { !$0.paused }, by: \.branchKey) {
+            let group = group.filter { asked.contains($0.url) }
             // Without the required checks we can't tell pass from fail: don't update, merge or pause here.
             if unknownCI.contains(key) {
                 for e in group { set(e.url) { $0.status = "error: couldn't read required checks for \(e.base)" } }
@@ -574,8 +684,13 @@ final class Queue {
             for e in group {
                 guard let i = infos[e.url] else { set(e.url) { $0.status = "error: gh pr view failed" }; continue }
                 switch decide(i, ci: e.ci ?? "unknown") {
-                case .done: recordMerge(e, byApp: false)
+                case .done: recordMerge(e, byApp: e.mergeQueueHead != nil)
                 case .pause(let why): set(e.url) { $0.paused = true; $0.status = why }; tell(.paused, "Paused \(e.title): \(why)", e.url)
+                case let a where e.mergeQueueHead == i.headRefOid:
+                    // Already handed to GitHub's merge queue: leave it alone while it's in there. If GitHub dropped it,
+                    // don't put the same commit back: it would go round forever.
+                    guard let mq = try? await mergeQueue(e.url), !mq.isInMergeQueue else { continue }
+                    live.append((e, i, a == .merge ? .wait(droppedNote) : a))
                 case let a: live.append((e, i, a))
                 }
             }
@@ -594,17 +709,24 @@ final class Queue {
                     _ = try await gh(["pr", "update-branch", e.url])
                     set(e.url) { $0.status = "updating: waiting for CI on the updated branch" }
                 case .merge:
-                    // --match-head-commit: refuse if someone pushed since we looked.
-                    let how = now.mergeMethod ?? mergeMethod   // now: you may have changed it during this check
-                    _ = try await gh(["pr", "merge", e.url, "--\(how.rawValue)", "--match-head-commit", i.headRefOid])
-                    recordMerge(e, byApp: true)
+                    let mq = try await mergeQueue(e.url)
+                    // That call took a moment too: look again before the one step that can't be undone.
+                    guard running, let now = entries.first(where: { $0.url == e.url }) else { continue }
+                    if !mq.isInMergeQueue {
+                        // --match-head-commit: refuse if someone pushed since we looked.
+                        _ = try await gh(["pr", "merge", e.url, "--\(method(now).rawValue)", "--match-head-commit", i.headRefOid])
+                    }
+                    if mq.isMergeQueueEnabled {
+                        set(e.url) { $0.mergeQueueHead = i.headRefOid; $0.status = "in GitHub's merge queue"; $0.stuckNotified = nil }
+                    } else {
+                        recordMerge(e, byApp: true)
+                    }
                 case .wait(let why):
                     setWait(e, why)
                 default: break
                 }
             } catch {
-                // Transient (network, race with another merge): retry next tick.
-                set(e.url) { $0.status = "error: \(error.localizedDescription.prefix(80))" }
+                setFailed(e, error)
             }
         }
     }
@@ -626,12 +748,16 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
                   : UserDefaults(suiteName: "local.prqueue.scratch")!)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var panel: QueuePanel!
+    private(set) var settled = false   // open, and done sliding in
+    private var topLeft = NSPoint.zero   // fixed while open: the icon shifts when its count changes
+    private var isOpen = false   // not panel.isVisible: that stays true while the panel fades out
 
     override init() {
         super.init()
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
         panel = makePanel()
+        NSApp.mainMenu = makeMainMenu()
         q.start()
         // First run, or `open -a "PR Queue" --args --settings`.
         if q.repos.isEmpty || CommandLine.arguments.contains("--settings") { DispatchQueue.main.async { self.openSetup() } }
@@ -644,11 +770,18 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         q.onChange = { [weak self] in
             guard let self else { return }
             refreshIcon()
+            applyTheme()
             guard panel.isVisible else { return }   // hidden: skip the redraw; showPanel catches up
-            objectWillChange.send()
-            DispatchQueue.main.async { self.placePanel() }   // after SwiftUI lays out the new content
+            objectWillChange.send()   // a new height comes back through contentResized
         }
         refreshIcon()
+        applyTheme()
+    }
+
+    // Covers the panel and the Settings window.
+    private func applyTheme() {
+        let want = q.theme.appearance
+        if NSApp.appearance?.name != want?.name { NSApp.appearance = want }
     }
 
     func refreshIcon() {
@@ -657,6 +790,23 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
                                      accessibilityDescription: "PR Queue")
         item.button?.title = q.entries.isEmpty ? "" : " \(q.entries.count)"
         item.button?.imagePosition = .imageLeading
+    }
+
+    // Never shown (no Dock icon, no menu bar), but macOS finds ⌘W, ⌘Q and the text field shortcuts through it.
+    private func makeMainMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose), keyEquivalent: "w")
+        menu.addItem(withTitle: "Quit PR Queue", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+        menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        menu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        menu.addItem(withTitle: "Cut", action: #selector(NSText.cut), keyEquivalent: "x")
+        menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        menu.addItem(withTitle: "Paste", action: #selector(NSText.paste), keyEquivalent: "v")
+        menu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll), keyEquivalent: "a")
+        let main = NSMenu(), item = NSMenuItem()
+        item.submenu = menu
+        main.addItem(item)
+        return main
     }
 
     // MARK: Panel
@@ -668,7 +818,9 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         // Built once, at launch: a view built at open time measured 0×0 (an empty panel), and rebuilding cost ~40 ms.
-        p.contentView = NSHostingView(rootView: PanelView(c: self))
+        let host = NSHostingView(rootView: PanelView(c: self))
+        host.sizingOptions = .intrinsicContentSize   // measurable, but only resize(to:) sets the window's size
+        p.contentView = host
         // Clicking anywhere else takes key focus away: close, like a menu.
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
@@ -676,21 +828,63 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         return p
     }
 
-    @objc func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
+    @objc func togglePanel() { isOpen ? hidePanel() : showPanel() }
 
     // The view doesn't redraw while hidden; this one redraw brings it up to date.
     func showPanel() {
+        isOpen = true
         objectWillChange.send()
         placePanel()
-        DispatchQueue.main.async { self.placePanel() }   // again once SwiftUI has measured the list
+        panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
-        item.button?.highlight(true)
+        DispatchQueue.main.async { self.slideIn() }   // once SwiftUI has measured the list
         Task { await q.tick() }   // opening starts a check; it doesn't wait for it
     }
 
+    // Drops out of the icon while fading in.
+    private func slideIn() {
+        guard isOpen else { return }
+        placePanel()
+        let end = panel.frame
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { panel.setFrameOrigin(NSPoint(x: end.minX, y: end.minY + 8)) }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+            panel.animator().alphaValue = 1
+            panel.animator().setFrame(end, display: true)
+            lightIcon(true, ctx)
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                guard self.isOpen, let view = self.panel.contentView else { return }
+                self.settled = true
+                self.resize(to: view.fittingSize.height)   // the list may have changed size meanwhile
+            }
+        })
+    }
+
     func hidePanel() {
-        panel.orderOut(nil)
-        item.button?.highlight(false)
+        guard isOpen else { return }   // orderOut also takes key focus away, which calls this again
+        isOpen = false; settled = false
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            panel.animator().alphaValue = 0
+            lightIcon(false, ctx)
+        }, completionHandler: {
+            MainActor.assumeIsolated { if !self.isOpen { self.panel.orderOut(nil) } }   // may have been reopened mid-fade
+        })
+    }
+
+    // A pill behind the icon while the panel is open. Not button.highlight(): AppKit clears that on mouse up,
+    // and macOS 27 doesn't draw it here even when it's set later.
+    private func lightIcon(_ on: Bool, _ ctx: NSAnimationContext) {
+        guard let button = item.button else { return }
+        ctx.allowsImplicitAnimation = true
+        button.wantsLayer = true
+        button.layer?.cornerRadius = min(button.bounds.width, button.bounds.height) / 2
+        // The menu bar can be dark while the app is light, so use the button's own appearance.
+        button.effectiveAppearance.performAsCurrentDrawingAppearance {
+            button.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(on ? 0.25 : 0).cgColor
+        }
     }
 
     // Right under the icon, the content's own height, kept on screen.
@@ -700,7 +894,18 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         let icon = bw.convertToScreen(button.convert(button.bounds, to: nil))
         let screen = (bw.screen ?? NSScreen.main)?.visibleFrame ?? .zero
         let x = min(max(icon.midX - size.width / 2, screen.minX + 8), screen.maxX - size.width - 8)
-        panel.setFrame(NSRect(x: x, y: icon.minY - 6 - size.height, width: size.width, height: size.height), display: true)
+        topLeft = NSPoint(x: x.rounded(), y: (icon.minY - 6).rounded())
+        resize(to: size.height)
+    }
+
+    // Called for every frame of a height animation, so the window's edge moves with its content.
+    func contentResized(_ height: CGFloat) {
+        if settled { resize(to: height) }
+    }
+
+    private func resize(to height: CGFloat) {
+        let height = height.rounded(.up)
+        panel.setFrame(NSRect(x: topLeft.x, y: topLeft.y - height, width: 420, height: height), display: true)
     }
 
     // MARK: Actions (the panel calls these)

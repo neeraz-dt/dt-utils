@@ -244,6 +244,7 @@ struct SettingsView: View {
         HStack(spacing: 0) {
             sidebar
                 .frame(width: 230)
+                .background(Theme.panel(m.q))   // same as the panel, so the sliders in General show their effect here
                 .background(Blur(material: .sidebar))
                 // Drawn over the sidebar's edge, not as its own column: a gap between the two blurs shows raw background.
                 .overlay(alignment: .trailing) { Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1) }
@@ -252,6 +253,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 28).padding(.top, 48).padding(.bottom, 28)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .background(Theme.panel(m.q))
             .background(Blur(material: .underWindowBackground))
         }
         .background(Blur(material: .underWindowBackground))   // backstop: nothing see-through without blur
@@ -330,7 +332,7 @@ struct SettingsView: View {
         case .github: githubPage
         case .general:
             SettingsGroup {
-                SettingRow(title: "Running", detail: "Off: keeps checking and showing status, but doesn't update or merge.") {
+                SettingRow(title: "Running", detail: "On: updates and merges queued PRs as you, without asking. Off: only shows their status.") {
                     toggle(m.bind(\.running))
                 }
                 SettingRow(title: "Auto-add my approved PRs",
@@ -338,6 +340,16 @@ struct SettingsView: View {
                     toggle(m.bind(\.autoAdd))
                 }
                 SettingRow(title: "Start at login", divider: false) { toggle(m.startAtLogin) }
+            }
+            SettingsGroup(title: "Look", footer: "Applies to the panel and this window. Defaults: 75% dark, 0% light.") {
+                SettingRow(title: "Theme", detail: "System follows macOS.") {
+                    Picker("Theme", selection: m.bind(\.theme)) {
+                        ForEach(ThemeChoice.allCases, id: \.self) { Text($0.rawValue.capitalized) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
+                }
+                SettingRow(title: "Dark theme", detail: "Higher is darker.") { strength("Dark theme", m.bind(\.darkness)) }
+                SettingRow(title: "Light theme", detail: "Higher is lighter.", divider: false) { strength("Light theme", m.bind(\.lightness)) }
             }
         case .merging: mergingPage
         case .repos: reposPage
@@ -350,11 +362,19 @@ struct SettingsView: View {
         Toggle("", isOn: b).labelsHidden().toggleStyle(.switch).controlSize(.small)
     }
 
+    private func strength(_ name: String, _ b: Binding<Double>) -> some View {
+        HStack(spacing: 8) {
+            Slider(value: b, in: 0...0.9) { Text(name) }.labelsHidden().controlSize(.small).frame(width: 160)
+            Text(b.wrappedValue, format: .percent.precision(.fractionLength(0)))
+                .font(.system(size: 11.5)).foregroundStyle(.secondary).monospacedDigit().frame(width: 34, alignment: .trailing)
+        }
+    }
+
     private var mergingPage: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup(title: "Default merge method",
-                          footer: "To change one PR: hover its row in the panel, then click the Squash or Merge pill.") {
-                HStack(spacing: 14) { methodTile(.squash); methodTile(.merge) }.padding(14)
+                          footer: "If a repo doesn't allow this one, its PRs use one it does. To change one PR: hover its row in the panel, then click the pill.") {
+                HStack(spacing: 14) { ForEach(MergeMethod.allCases, id: \.self) { methodTile($0) } }.padding(14)
             }
             SettingsGroup(title: "Keep order",
                           footer: "On: PRs into that branch merge strictly in list order. Off: whichever approved PR is ready first.") {
@@ -398,7 +418,7 @@ struct SettingsView: View {
         .animation(.snappy(duration: 0.2), value: on)
     }
 
-    // Squash: several commits become one. Merge commit: two lines joined.
+    // Squash: several commits become one. Merge commit: two lines joined. Rebase: the commits, one after another.
     @ViewBuilder private func illustration(_ how: MergeMethod) -> some View {
         switch how {
         case .squash:
@@ -409,6 +429,13 @@ struct SettingsView: View {
             }
         case .merge:
             Image(systemName: "arrow.triangle.merge").font(.system(size: 30, weight: .medium))
+        case .rebase:
+            HStack(spacing: 0) {
+                ForEach(0..<4, id: \.self) { n in
+                    if n > 0 { Rectangle().frame(width: 12, height: 2) }
+                    Circle().frame(width: 10, height: 10)
+                }
+            }
         }
     }
 
