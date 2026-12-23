@@ -205,6 +205,14 @@ func repoOf(_ url: String) -> String? {
     return parts.count >= 3 ? "\(parts[1])/\(parts[2])" : nil
 }
 
+// Any page of a PR (…/pull/12/files, ?query, #comment) → its plain link, so one PR is never queued twice. nil: not a PR.
+func prLink(_ raw: String) -> String? {
+    guard let u = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)), let scheme = u.scheme, let host = u.host else { return nil }
+    let p = u.pathComponents   // ["/", "Owner", "repo", "pull", "6800", ...]
+    guard p.count >= 5, p[3] == "pull", Int(p[4]) != nil else { return nil }
+    return "\(scheme)://\(host)/\(p[1])/\(p[2])/pull/\(p[4])"
+}
+
 // "owner/repo", or any GitHub link inside the repo → "owner/repo". nil if it's neither.
 func parseRepo(_ raw: String) -> String? {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,6 +254,24 @@ struct Entry: Codable {
     var repo: String { repoOf(url) ?? "" }
     // PRs merge one at a time per target branch. `main` in two repos are two separate lines.
     var branchKey: String { "\(repo.lowercased())|\(base)" }
+}
+
+// Why a PR needs you, for its row. nil: nothing to do but wait.
+func reason(_ e: Entry) -> String? {
+    switch e.status {
+    case "draft": return "Draft: mark it ready for review"
+    case "conflict": return "Conflicts with \(e.base)"
+    case "closed": return "Closed without merging"
+    case "blocked: changes requested": return "Changes requested"
+    case "blocked: a required check failed":
+        let failed = (e.failedChecks ?? []).filter { !$0.hasSuffix("(not required)") }
+        return failed.isEmpty ? "A required check failed" : "Failed: \(failed.joined(separator: ", "))"
+    case let s where s.hasPrefix("blocked: unknown"):   // often gone by the next check, so wait for the second
+        return e.stuckNotified == true ? "GitHub blocks the merge. Open it to see why" : nil
+    case let s where s.hasPrefix("dropped"): return "D" + s.dropFirst()
+    case let s where s.hasPrefix("error: "): return String(s.dropFirst(7).prefix(1)).uppercased() + s.dropFirst(8)
+    default: return e.paused ? e.status : nil
+    }
 }
 
 enum ThemeChoice: String, CaseIterable {
@@ -429,8 +455,30 @@ final class Queue {
         remove(e); tell(.merged, "Merged \(e.title)", e.url)
     }
 
-    // Removed from the menu by hand: don't auto-add it again.
-    func dismiss(_ e: Entry) { dismissed.insert(e.url); remove(e) }
+    // One line at the top of the panel for a few seconds: a removal you can undo, or a link that couldn't be added.
+    struct Notice { let id = UUID(); let text: String; var removed: (entry: Entry, at: Int)? = nil }
+    private(set) var notice: Notice? { didSet { onChange() } }
+    private func show(_ n: Notice) {
+        notice = n
+        Task { try? await Task.sleep(for: .seconds(8)); if notice?.id == n.id { notice = nil } }
+    }
+
+    // Removed by hand: don't auto-add it again.
+    func dismiss(_ e: Entry) {
+        guard let at = entries.firstIndex(where: { $0.url == e.url }) else { return }
+        let removed = entries[at]
+        dismissed.insert(e.url); remove(e)
+        show(Notice(text: "Removed \(e.title)", removed: (removed, at)))
+    }
+
+    func undoRemove() {
+        guard let r = notice?.removed else { return }
+        notice = nil
+        dismissed.remove(r.entry.url)
+        guard !entries.contains(where: { $0.url == r.entry.url }) else { return }
+        entries.insert(r.entry, at: min(r.at, entries.count))
+        Task { await tick() }
+    }
 
     private func autoAddMine() async {
         let queued = Set(entries.map(\.url))
@@ -511,20 +559,44 @@ final class Queue {
     }
 
     func add(_ raw: String, check: Bool = true) async {
-        let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !url.isEmpty, !entries.contains(where: { $0.url == url }) else { return }
-        guard let repo = repoOf(url) else { notify(Note(kind: .problem, text: "Not a PR link: \(url)")); return }
+        guard let url = prLink(raw), let repo = repoOf(url) else {
+            return addFailed("Not a PR link: \(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))")
+        }
+        guard !adding.contains(url) else { return }
+        if let e = entries.first(where: { $0.url == url }) { return show(Notice(text: "Already queued: \(e.title)")) }
+        adding.append(url); defer { adding.removeAll { $0 == url } }
         dismissed.remove(url)   // added by hand: auto-add may track it again
         do {
             let i = try await view(url)
             guard !entries.contains(where: { $0.url == url }) else { return }   // added twice while gh was answering
             entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)"))
+            adding.removeAll { $0 == url }
             if !hasRepo(repo) { repos.append(repo) }   // so Your PRs lists your PRs there too
             if check { await tick() }
-        } catch { notify(Note(kind: .problem, text: "Can't add \(url): \(error.localizedDescription)")) }
+        } catch { addFailed("Can't add \(url): \(error.localizedDescription)") }
+    }
+
+    // Links being looked up on GitHub: the panel shows a row for each.
+    private(set) var adding: [String] = [] { didSet { if adding != oldValue { onChange() } } }
+
+    // In the panel, and as a notification for when it's closed.
+    private func addFailed(_ why: String) {
+        show(Notice(text: why)); notify(Note(kind: .problem, text: why))
     }
 
     func move(_ url: String, onto e: Entry) { entries = moved(entries, url, onto: e.url); Task { await tick() } }
+
+    // As the panel shows them: by repo, then target branch.
+    var groups: [(key: String, items: [Entry])] {
+        Dictionary(grouping: entries, by: \.branchKey).map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
+    }
+
+    // One place up (-1) or down (+1) among the PRs into the same branch. nil: already at that end.
+    func neighbor(_ e: Entry, _ by: Int) -> Entry? {
+        let line = entries.filter { $0.branchKey == e.branchKey }
+        guard let k = line.firstIndex(where: { $0.url == e.url }), line.indices.contains(k + by) else { return nil }
+        return line[k + by]
+    }
 
     func remove(_ e: Entry) { entries.removeAll { $0.url == e.url } }
 
@@ -737,6 +809,11 @@ final class Queue {
 // Borderless panels can't take keys by default; this one needs them for ⌘R, ⌘, and Esc.
 final class QueuePanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    var onKey: (NSEvent) -> Bool = { _ in false }   // true: handled
+    override func sendEvent(_ e: NSEvent) {
+        if e.type == .keyDown, onKey(e) { return }
+        super.sendEvent(e)
+    }
 }
 
 // Owns the menu bar icon, the panel under it, the Settings window and updates.
@@ -748,6 +825,7 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
                   : UserDefaults(suiteName: "local.prqueue.scratch")!)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var panel: QueuePanel!
+    @Published var selected: String?   // the row picked with the arrow keys
     private(set) var settled = false   // open, and done sliding in
     private var topLeft = NSPoint.zero   // fixed while open: the icon shifts when its count changes
     private var isOpen = false   // not panel.isVisible: that stays true while the panel fades out
@@ -796,7 +874,7 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
     private func makeMainMenu() -> NSMenu {
         let menu = NSMenu()
         menu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose), keyEquivalent: "w")
-        menu.addItem(withTitle: "Quit PR Queue", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit PR Queue", action: #selector(quit), keyEquivalent: "q").target = self
         menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
         menu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
         menu.addItem(withTitle: "Cut", action: #selector(NSText.cut), keyEquivalent: "x")
@@ -821,6 +899,7 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         let host = NSHostingView(rootView: PanelView(c: self))
         host.sizingOptions = .intrinsicContentSize   // measurable, but only resize(to:) sets the window's size
         p.contentView = host
+        p.onKey = { [weak self] in self?.rowKey($0) ?? false }
         // Clicking anywhere else takes key focus away: close, like a menu.
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
@@ -828,11 +907,34 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         return p
     }
 
+    // ↑ ↓ pick a row, Return opens it, ⌫ removes it, ⌘↑ ⌘↓ move it. (SwiftUI's keyboardShortcut ignores plain arrows here.)
+    private func rowKey(_ event: NSEvent) -> Bool {
+        let rows = q.groups.flatMap(\.items)
+        let k = rows.firstIndex { $0.url == selected }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        switch (event.specialKey, mods) {
+        case (.downArrow, []) where !rows.isEmpty: selected = rows[min((k ?? -1) + 1, rows.count - 1)].url
+        case (.upArrow, []) where !rows.isEmpty: selected = rows[max((k ?? rows.count) - 1, 0)].url
+        case (.carriageReturn, []), (.enter, []):
+            guard let k else { return false }
+            open(rows[k].url)
+        case (.delete, []):
+            guard let k else { return false }
+            selected = k + 1 < rows.count ? rows[k + 1].url : k > 0 ? rows[k - 1].url : nil
+            q.dismiss(rows[k])
+        case (.upArrow, .command), (.downArrow, .command):
+            guard let k else { return false }
+            if let n = q.neighbor(rows[k], event.specialKey == .upArrow ? -1 : 1) { q.move(rows[k].url, onto: n) }
+        default: return false
+        }
+        return true
+    }
+
     @objc func togglePanel() { isOpen ? hidePanel() : showPanel() }
 
     // The view doesn't redraw while hidden; this one redraw brings it up to date.
     func showPanel() {
-        isOpen = true
+        isOpen = true; selected = nil
         objectWillChange.send()
         placePanel()
         panel.alphaValue = 0
@@ -920,9 +1022,10 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
         Task { await q.add(s) }
     }
 
-    func copyNumber(_ url: String) {
+    func copyNumber(_ url: String) { copy(URL(string: url)?.lastPathComponent ?? "") }
+    func copy(_ s: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(URL(string: url)?.lastPathComponent ?? "", forType: .string)
+        NSPasteboard.general.setString(s, forType: .string)
     }
 
     // A click on a notification or one of its buttons.
@@ -932,7 +1035,18 @@ final class MenuController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     @objc func checkNow() { Task { await q.tick() } }
-    func quit() { NSApp.terminate(nil) }
+    // Asked here, not in applicationShouldTerminate: shutting down or updating must never wait for an answer.
+    @objc func quit() {
+        let n = q.entries.count
+        guard q.running, n > 0 else { return NSApp.terminate(nil) }
+        hidePanel()
+        let a = NSAlert()
+        a.messageText = "Quit PR Queue?"
+        a.informativeText = "\(n == 1 ? "1 queued PR" : "\(n) queued PRs") won't be updated or merged until you open it again."
+        a.addButton(withTitle: "Quit"); a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { NSApp.terminate(nil) }
+    }
 
     // A new window each time, so it shows current settings.
     private var setupWindow: NSWindow?

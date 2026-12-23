@@ -482,6 +482,37 @@ extension Queue {
         #expect(launch().running)
     }
 
+    @Test func undoRemove() async {
+        gh.pr(1, "BLOCKED"); gh.pr(2, "BLOCKED"); gh.pr(3, "BLOCKED")
+        let q = await makeQueue(gh, 1, 2, 3)
+        q.dismiss(q.entry(2)!)
+        #expect(q.queued == ["#1 PR 1", "#3 PR 3"])
+        q.undoRemove(); q.undoRemove()
+        #expect(q.queued == ["#1 PR 1", "#2 PR 2", "#3 PR 3"] && q.notice == nil)
+    }
+
+    // Any page of a PR is that PR; a second paste says so instead of adding it twice.
+    @Test func samePRFromAnotherPage() async {
+        gh.pr(1, "BLOCKED")
+        let q = await makeQueue(gh, 1)
+        await q.add(url(1) + "/files?w=1#diff", check: false)
+        #expect(q.queued == ["#1 PR 1"] && q.adding.isEmpty)
+        #expect(q.notice?.text == "Already queued: #1 PR 1")
+        #expect(prLink("https://github.com/o/r/issues/1") == nil && prLink("https://github.com/o/r") == nil)
+    }
+
+    @Test func reasons() {
+        func r(_ status: String, stuck: Bool? = nil, failed: [String]? = nil) -> String? {
+            reason(Entry(url: url(1), base: "main", title: "", status: status, stuckNotified: stuck, failedChecks: failed))
+        }
+        #expect(r("queued") == nil && r("CI running") == nil && r("review: waiting for approval") == nil)
+        #expect(r("conflict") == "Conflicts with main")
+        #expect(r("blocked: a required check failed", failed: ["Build", "Lint (not required)"]) == "Failed: Build")
+        #expect(r("error: no permission") == "No permission")
+        #expect(r("blocked: unknown reason, check GitHub") == nil)
+        #expect(r("blocked: unknown reason, check GitHub", stuck: true) != nil)
+    }
+
     @Test func lookSurvivesRestart() {
         let name = UUID().uuidString, d = UserDefaults(suiteName: name)!
         defer { d.removePersistentDomain(forName: name) }

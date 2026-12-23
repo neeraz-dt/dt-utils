@@ -7,15 +7,18 @@ struct PanelView: View {
     @State private var showMerged = false
     @State private var contentHeight: CGFloat = 0
     @State private var headerHeight: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var motion: Animation? { reduceMotion ? nil : .snappy(duration: 0.2) }
     private var q: Queue { c.q }
 
     var body: some View {
         VStack(spacing: 0) {
             header.background(GeometryReader { g in Color.clear.onChange(of: g.size.height, initial: true) { headerHeight = $1 } })
-            ScrollView {
+            ScrollViewReader { scroll in ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     banners
                     addBar
+                    notice
                     if showMine { mine }
                     queue
                     merged
@@ -28,19 +31,22 @@ struct PanelView: View {
                 }
                 .background(GeometryReader { g in Color.clear.preference(key: HeightKey.self, value: g.size.height) })
             }
+            .onChange(of: c.selected) { if let s = $1 { scroll.scrollTo(s) } } }
             .modifier(AnimatedHeight(height: min(contentHeight, 560)) { c.contentResized(headerHeight + $0) })
             .onPreferenceChange(HeightKey.self) { h in
-                withAnimation(c.settled ? .snappy(duration: 0.2) : nil) { contentHeight = h }
+                withAnimation(c.settled ? motion : nil) { contentHeight = h }
             }
         }
         .frame(width: 420)
         .background(Theme.panel(q))
         .background(Glass())
         .clipShape(Theme.panelShape)
-        .animation(.snappy(duration: 0.2), value: showMine)
-        .animation(.snappy(duration: 0.2), value: showMerged)
-        .animation(.snappy(duration: 0.2), value: q.foldedRepos)
-        .animation(.snappy(duration: 0.2), value: q.entries.map(\.url))
+        .animation(motion, value: showMine)
+        .animation(motion, value: showMerged)
+        .animation(motion, value: q.foldedRepos)
+        .animation(motion, value: q.entries.map(\.url))
+        .animation(motion, value: q.adding)
+        .animation(motion, value: q.notice?.id)
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
@@ -57,7 +63,7 @@ struct PanelView: View {
             IconButton(symbol: "arrow.clockwise", help: "Refresh (⌘R)", action: c.checkNow).keyboardShortcut("r")
             IconButton(symbol: "gearshape", help: "Settings (⌘,)", action: c.openSetup).keyboardShortcut(",")
             IconButton(symbol: "power", help: "Quit (⌘Q)", action: c.quit).keyboardShortcut("q")
-            Button("", action: c.hidePanel).keyboardShortcut(.cancelAction).frame(width: 0).opacity(0)   // Esc closes
+            Button("", action: c.hidePanel).keyboardShortcut(.cancelAction).frame(width: 0).opacity(0).accessibilityHidden(true)   // Esc closes
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
@@ -115,6 +121,20 @@ struct PanelView: View {
         }
     }
 
+    @ViewBuilder private var notice: some View {
+        if let n = q.notice {
+            HStack(spacing: 8) {
+                Text(n.text).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
+                Spacer(minLength: 8)
+                if n.removed != nil {
+                    Button("Undo", action: q.undoRemove).keyboardShortcut("z").controlSize(.small).help("Undo (⌘Z)")
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(Theme.cardShape.fill(Theme.card))
+        }
+    }
+
     // Your open PRs in your repos. Click + to queue one; anyone else's PR goes in by link.
     @ViewBuilder private var mine: some View {
         let queued = Set(q.entries.map(\.url))
@@ -140,7 +160,20 @@ struct PanelView: View {
     // MARK: Queue
 
     @ViewBuilder private var queue: some View {
-        if q.entries.isEmpty {
+        if !q.adding.isEmpty {
+            Card {
+                ForEach(q.adding, id: \.self) { url in
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small).frame(width: 20, height: 20)
+                        Text("Adding \(repoName(repoOf(url) ?? "")) #\(url.split(separator: "/").last ?? "")…")
+                            .font(.system(size: 13)).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                }
+            }
+        }
+        if q.entries.isEmpty && q.adding.isEmpty {
             VStack(spacing: 6) {
                 Image(systemName: "tray").font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
                 Text("Nothing queued").font(.system(size: 13, weight: .medium))
@@ -149,7 +182,7 @@ struct PanelView: View {
             .frame(maxWidth: .infinity).padding(.vertical, 18)
         }
         // Repo, then target branch.
-        ForEach(groups, id: \.key) { g in
+        ForEach(q.groups, id: \.key) { g in
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(repoName(g.items[0].repo)).font(.system(size: 11.5, weight: .semibold))
@@ -171,10 +204,6 @@ struct PanelView: View {
                 }
             }
         }
-    }
-
-    private var groups: [(key: String, items: [Entry])] {
-        Dictionary(grouping: q.entries, by: \.branchKey).map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
     }
 
     // MARK: Merged today
@@ -234,20 +263,18 @@ func splitTitle(_ title: String) -> (number: String, text: String) {
 
 struct QueueRow: View {
     let e: Entry
-    let c: MenuController
+    @ObservedObject var c: MenuController   // observed: a row also shows things that aren't in its entry, like being picked
     @State private var hover = false
     @State private var dropOver = false
 
-    // ⚠ only when a person has to look; the reason is in the hover text. Not while gh itself is broken:
-    // the banner covers that.
-    private var needsLook: Bool {
-        c.q.ghProblem == nil && ["conflict", "draft", "closed", "error", "blocked: unknown", "dropped"].contains { e.status.hasPrefix($0) }
-    }
+    // Only when a person has to look. Not while gh itself is broken: the banner covers that.
+    private var why: String? { c.q.ghProblem == nil ? reason(e) : nil }
+    private var picked: Bool { c.selected == e.url }
 
     var body: some View {
         row
         .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(hover ? 0.06 : 0)).padding(3))
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(picked ? 0.14 : hover ? 0.06 : 0)).padding(3))
         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.a, lineWidth: 2).padding(3).opacity(dropOver ? 1 : 0))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
@@ -260,15 +287,39 @@ struct QueueRow: View {
             return true
         } isTargeted: { dropOver = $0 }
         .help(helpText)
+        .contextMenu { menu }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(e.title). \(why ?? detail). \(StatusMarks(review: e.review, ci: e.ci).words)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { c.open(e.url) }
+        .accessibilityActions { menu }
     }
 
-    // One calm line: mark, title, number. The merge pill shows only when this PR differs from the default (or on
-    // hover); an orange icon when something needs you. The reason and everything else are in the hover text.
+    @ViewBuilder private var menu: some View {
+        Button("Open on GitHub") { c.open(e.url) }
+        Button("Copy Link") { c.copy(e.url) }
+        Button("Copy PR Number") { c.copyNumber(e.url) }
+        Divider()
+        Picker("Merge With", selection: Binding(get: { c.q.method(e) }, set: { c.q.setMethod(e, $0) })) {
+            ForEach(c.q.allowedMethods(e.repo), id: \.self) { Text($0.label) }
+        }
+        .pickerStyle(.menu)
+        if let up = c.q.neighbor(e, -1) { Button("Move Up") { c.q.move(e.url, onto: up) } }
+        if let down = c.q.neighbor(e, 1) { Button("Move Down") { c.q.move(e.url, onto: down) } }
+        Divider()
+        Button("Remove from Queue") { c.q.dismiss(e) }
+    }
+
+    // One calm line: mark, title, number. A second one only when something needs you. The merge pill shows only when
+    // this PR differs from the default (or on hover). Everything else is in the hover text.
     private var row: some View {
         let t = splitTitle(e.title)
         return HStack(alignment: .center, spacing: 10) {
             StatusMarks(review: e.review, ci: e.ci)
-            Text(t.text).font(.system(size: 13)).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(t.text).font(.system(size: 13)).lineLimit(1)
+                if let why { Text(why).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2) }
+            }
             Spacer(minLength: 6)
             if hover {
                 HStack(spacing: 2) {
@@ -276,13 +327,13 @@ struct QueueRow: View {
                     RowIcon(symbol: "xmark", help: "Remove from queue") { c.q.dismiss(e) }
                 }
             } else {
-                if e.paused || needsLook {
+                if e.paused || why != nil {
                     Image(systemName: e.paused ? "pause.fill" : "exclamationmark.triangle.fill")
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
                 Text(t.number).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
             }
-            if hover || c.q.method(e) != c.q.mergeMethod { MethodPill(e: e, q: c.q) }
+            if hover || c.q.method(e) != c.q.mergeMethod { MethodPill(e: e, c: c) }
         }
     }
 
@@ -305,7 +356,8 @@ struct QueueRow: View {
 // Click to switch this PR to the next merge method its repo allows. Tinted when it differs from the default.
 struct MethodPill: View {
     let e: Entry
-    let q: Queue
+    @ObservedObject var c: MenuController
+    private var q: Queue { c.q }
     var body: some View {
         let how = q.method(e)
         let custom = how != q.mergeMethod
@@ -335,6 +387,8 @@ struct MineRow: View {
                 Text(t.number + (pr.isDraft ? " · draft" : "") + (pr.baseRefName.map { " · into \($0)" } ?? ""))
                     .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
             }
+            .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
+            .accessibilityAction { c.open(pr.url) }
             Spacer()
             if queued {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(.green)
@@ -383,6 +437,8 @@ struct MergedRow: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
         .contentShape(Rectangle())
         .onTapGesture { c.open(r.url) }
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
+        .accessibilityAction { c.open(r.url) }
         .help("\(r.title)\nInto \(repoOf(r.url) ?? "") \(r.base)")
     }
 }
@@ -393,12 +449,23 @@ struct StatusMarks: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             ciIcon.font(.system(size: 17))
-            Circle().fill(reviewColor).frame(width: 8, height: 8)
-                .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
-                .offset(x: 2, y: 2)
+            // A different shape for each, not only a color.
+            Image(systemName: reviewSymbol).font(.system(size: 9.5, weight: .bold))
+                .symbolRenderingMode(.palette).foregroundStyle(.black, reviewColor)
+                .background(Circle().fill(Color(nsColor: .windowBackgroundColor)).padding(-1.5))
+                .offset(x: 4, y: 4)
         }
         .frame(width: 20, height: 20)
-        .help("Review: \(reviewText). CI: \(ciText).")
+        .help(words).accessibilityElement(children: .ignore).accessibilityLabel(words)
+    }
+    var words: String { "Review: \(reviewText). CI: \(ciText)." }
+    private var reviewSymbol: String {
+        switch review {
+        case "APPROVED", "": "checkmark.circle.fill"
+        case "CHANGES_REQUESTED": "xmark.circle.fill"
+        case "REVIEW_REQUIRED": "ellipsis.circle.fill"
+        default: "questionmark.circle.fill"
+        }
     }
     @ViewBuilder private var ciIcon: some View {
         switch ci {
@@ -508,7 +575,7 @@ struct IconButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(help)
+        .help(help).accessibilityLabel(help)
     }
 }
 
@@ -523,7 +590,7 @@ struct RowIcon: View {
         .buttonStyle(.plain)
         .foregroundStyle(enabled ? .secondary : .quaternary)
         .disabled(!enabled)
-        .help(help)
+        .help(help).accessibilityLabel(help)
     }
 }
 

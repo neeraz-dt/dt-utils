@@ -71,7 +71,8 @@ Click the merge-arrows icon in the menu bar to open the panel; click it again, p
 close it. The number next to the icon is how many PRs are queued; the icon turns into ⚠ when a queued PR is paused or
 `gh` stops working.
 
-**At the top**: who `gh` acts as and when it last checked, then **Refresh** (⌘R), **Settings** (⌘,) and **Quit** (⌘Q).
+**At the top**: who `gh` acts as and when it last checked, then **Refresh** (⌘R), **Settings** (⌘,) and **Quit** (⌘Q, asks first while PRs
+are queued).
 Banners appear under it when something needs you:
 
 | Banner | Means |
@@ -96,18 +97,19 @@ Keep order is on for it. Each row shows:
 | Mark | Meaning |
 | --- | --- |
 | ✓ / ✗ / 🕒 / dashed circle | Required CI passed / failed / running / unknown |
-| Small dot on it: green / yellow / red / grey | Approved (or no review needed) / waiting for review / changes requested / not checked yet |
-| ⚠ | Needs a look: conflict, draft, closed, error, or blocked for a reason the app can't see |
+| Small mark on it: ✓ / … / ✗ / ? | Approved (or no review needed) / waiting for review / changes requested / not checked yet |
+| ⚠ | Needs a look: an error, dropped from GitHub's merge queue, or blocked for a reason the app can't see |
 | ⏸ | Paused: the app won't act on it until the reason goes away |
 
-- One line per PR: marks, title, PR number. An orange ⏸ or ⚠ by the number means it needs you (paused, conflict,
-  draft).
-- Hover a row for the reason, its status, how long CI has run, who approved and which checks failed.
+- One line per PR: marks, title, PR number. When it needs you, a second line in orange says why.
+- Hover a row for its status, how long CI has run, who approved and which checks failed.
 - Click a row to open the PR.
 - The merge pill (**Squash / Merge / Rebase**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
   Click it to switch to the next method the repo allows.
 - Drag a row onto another row of the same branch to take its place.
-- Hover also shows **⧉** to copy the PR number and **✕** to remove.
+- Hover also shows **⧉** to copy the PR number and **✕** to remove. **Undo** (⌘Z) brings it back for a few seconds.
+- Right-click a row for everything it can do: open, copy, merge method, move, remove.
+- Keyboard: **↑ ↓** pick a row, **Return** opens it, **⌫** removes it, **⌘↑ ⌘↓** move it. Rows work with VoiceOver too.
 
 **Merged today** (at the bottom) lists what was merged while queued, with the time.
 
