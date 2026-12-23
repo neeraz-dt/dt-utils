@@ -468,31 +468,37 @@ final class Queue {
     }
 
     // Undo outlives the message: it goes back through every removal until the panel closes.
-    private var removed: [(entry: Entry, at: Int)] = []
+    // One item per removal: a single PR, or a whole cleared queue.
+    private var removed: [[(entry: Entry, at: Int)]] = []
     func forgetRemoved() { removed = []; notice = nil }
 
-    // Removed by hand: don't auto-add it again.
-    func dismiss(_ e: Entry) {
-        guard let at = entries.firstIndex(where: { $0.url == e.url }) else { return }
-        removed.append((entries[at], at))
-        dismissed.insert(e.url); remove(e)
-        show(Notice(text: "Removed \(e.title)", canUndo: true))
+    // Removed by hand: don't auto-add them again.
+    func dismiss(_ e: Entry) { dismiss([e]) }
+    func dismiss(_ list: [Entry]) {
+        let urls = Set(list.map(\.url))
+        let gone = entries.enumerated().filter { urls.contains($1.url) }.map { (entry: $1, at: $0) }
+        guard let first = gone.first?.entry else { return }
+        removed.append(gone)
+        dismissed.formUnion(urls)
+        entries.removeAll { urls.contains($0.url) }
+        show(Notice(text: gone.count == 1 ? "Removed \(first.title)" : "Removed \(gone.count) PRs from \(first.base)", canUndo: true))
     }
 
     // Added by hand: auto-add may track it again, and there's no removal left to undo.
     private func addedAgain(_ url: String) {
         dismissed.remove(url)
-        guard removed.contains(where: { $0.entry.url == url }) else { return }
-        removed.removeAll { $0.entry.url == url }
+        guard removed.contains(where: { $0.contains { $0.entry.url == url } }) else { return }
+        removed = removed.map { $0.filter { $0.entry.url != url } }.filter { !$0.isEmpty }
         if notice?.canUndo == true { notice = nil }
     }
 
     func undoRemove() {
-        guard let r = removed.popLast() else { return }
+        guard let batch = removed.popLast() else { return }
         notice = nil
-        dismissed.remove(r.entry.url)
-        guard !entries.contains(where: { $0.url == r.entry.url }) else { return }
-        entries.insert(r.entry, at: min(r.at, entries.count))
+        var list = entries
+        for r in batch where !list.contains(where: { $0.url == r.entry.url }) { list.insert(r.entry, at: min(r.at, list.count)) }
+        dismissed.subtract(batch.map(\.entry.url))
+        entries = list
         Task { await tick() }
     }
 
@@ -628,12 +634,6 @@ final class Queue {
 
     // The default stores nil, so the PR follows later changes to it.
     func setMethod(_ e: Entry, _ how: MergeMethod) { set(e.url) { $0.mergeMethod = how == mergeMethod ? nil : how } }
-
-    // Switches one PR to the next method its repo allows.
-    func nextMethod(_ e: Entry) {
-        let allowed = allowedMethods(e.repo), k = allowed.firstIndex(of: method(e)) ?? 0
-        setMethod(e, allowed[(k + 1) % allowed.count])
-    }
 
     private func loadAllowedMethods(_ repo: String) async {
         if let c = allowedCache[repo.lowercased()], Date().timeIntervalSince(c.at) < 600 { return }

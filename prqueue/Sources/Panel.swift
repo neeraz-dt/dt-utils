@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The panel under the menu bar icon: banners, the queue by repo and branch, your PRs to add, merged today.
+// The panel under the menu bar icon: a banner, the queue by repo and branch, your PRs to add, merged today.
 struct PanelView: View {
     @ObservedObject var c: MenuController
     @State private var showMine = false
@@ -16,7 +16,7 @@ struct PanelView: View {
             header.background(GeometryReader { g in Color.clear.onChange(of: g.size.height, initial: true) { headerHeight = $1 } })
             ScrollViewReader { scroll in ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    banners
+                    banner
                     addBar
                     if showMine { mine }
                     queue
@@ -104,37 +104,40 @@ struct PanelView: View {
         return "\(q.login ?? "gh") · checked \(ago)"
     }
 
-    // MARK: Banners
+    // MARK: Banner
 
-    @ViewBuilder private var banners: some View {
+    // One at a time, most urgent first. Paused comes before an update: nothing may hide that merging has stopped.
+    @ViewBuilder private var banner: some View {
         if let p = q.ghProblem {
             Banner(symbol: "exclamationmark.octagon.fill", color: .red, title: p,
                    detail: p.contains("installed") ? "Run `brew install gh`, then `gh auth login`, in Terminal."
                                                    : "Run `gh auth login` in Terminal. Nothing updates or merges until then.") {
                 Button("Check again", action: c.checkNow).controlSize(.small)
             }
-        }
-        if q.repos.isEmpty {
-            Banner(symbol: "sparkles", color: .orange, title: "Finish setup", detail: "Pick the repos whose PRs you want listed.") {
-                Button("Open Settings", action: c.openSetup).controlSize(.small).buttonStyle(.borderedProminent)
+        } else if !q.started, !q.repos.isEmpty {
+            Banner(symbol: "arrow.triangle.merge", color: Brand.a, title: "Ready to merge for you",
+                   detail: "Queued PRs get updated and merged as \(q.login ?? "you"), without asking again, once they're approved and CI passes.") {
+                Button("Start") { q.running = true; c.checkNow() }.controlSize(.small).buttonStyle(.borderedProminent)
             }
-        }
-        if !q.started {
-            if !q.repos.isEmpty {
-                Banner(symbol: "arrow.triangle.merge", color: Brand.a, title: "Ready to merge for you",
-                       detail: "Queued PRs get updated and merged as \(q.login ?? "you"), without asking again, once they're approved and CI passes.") {
-                    Button("Start") { q.running = true; c.checkNow() }.controlSize(.small).buttonStyle(.borderedProminent)
-                }
+        } else if q.started, !q.running {
+            HStack(spacing: 6) {   // the play button in the header resumes
+                Image(systemName: "pause.fill").foregroundStyle(.orange)
+                Text("Paused").fontWeight(.semibold)
+                Text("Checking, but not updating or merging").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
-        } else if !q.running {
-            Banner(symbol: "pause.circle.fill", color: .orange, title: "Paused", detail: "Checking, but not updating or merging.") {
-                Button("Resume", action: c.togglePause).controlSize(.small)
-            }
-        }
-        if let u = c.update {
+            .font(.system(size: 11.5))
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Theme.cardShape.fill(Color.orange.opacity(0.14)))
+            .accessibilityElement(children: .combine)
+        } else if let u = c.update {
             Banner(symbol: "arrow.down.circle.fill", color: Brand.a, title: "PR Queue \(u.version) is available",
                    detail: c.updating ? "Updating…" : "Updates in place if you installed with Homebrew.") {
                 Button("Update", action: c.installUpdate).controlSize(.small).buttonStyle(.borderedProminent).disabled(c.updating)
+            }
+        } else if q.repos.isEmpty {
+            Banner(symbol: "sparkles", color: .orange, title: "Finish setup", detail: "Pick the repos whose PRs you want listed.") {
+                Button("Open Settings", action: c.openSetup).controlSize(.small).buttonStyle(.borderedProminent)
             }
         }
     }
@@ -208,6 +211,9 @@ struct PanelView: View {
                             .help("Keep order: merges strictly in list order")
                     }
                     Spacer()
+                    ClearButton { q.dismiss(g.items) }
+                        .help("Remove all \(g.items.count) from the queue. ⌘Z brings them back")
+                        .accessibilityLabel("Clear \(repoName(g.items[0].repo)) \(g.items[0].base)")
                     Text("\(g.items.count)").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary).monospacedDigit()
                 }
                 .padding(.horizontal, 4)
@@ -345,6 +351,7 @@ struct QueueRow: View {
     // Only when a person has to look. Not while gh itself is broken: the banner covers that.
     private var why: String? { c.q.ghProblem == nil ? reason(e) : nil }
     private var picked: Bool { c.selected == e.url }
+    private var otherMethod: MergeMethod? { c.q.method(e) == c.q.mergeMethod ? nil : c.q.method(e) }
 
     var body: some View {
         row
@@ -377,8 +384,8 @@ struct QueueRow: View {
         Button("Remove from Queue") { c.q.dismiss(e) }
     }
 
-    // One calm line: mark, title, number. A second one only when something needs you. The merge pill shows only when
-    // this PR differs from the default (or on hover). Everything else is in the hover text.
+    // One calm line: mark, title, number, and the merge method if it isn't the default. A second one only when
+    // something needs you. Everything else is in the hover text and the right-click menu.
     private var row: some View {
         let t = splitTitle(e.title)
         return HStack(alignment: .center, spacing: 10) {
@@ -388,19 +395,10 @@ struct QueueRow: View {
                 if let why { Text(why).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2) }
             }
             Spacer(minLength: 6)
-            if hover {
-                HStack(spacing: 2) {
-                    RowIcon(symbol: "doc.on.doc", help: "Copy PR number") { c.copyNumber(e.url) }
-                    RowIcon(symbol: "xmark", help: "Remove from queue") { c.q.dismiss(e) }
-                }
-            } else {
-                if e.paused || why != nil {
-                    Image(systemName: e.paused ? "pause.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 10)).foregroundStyle(.orange)
-                }
-                Text(t.number).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
-            }
-            if hover || c.q.method(e) != c.q.mergeMethod { MethodPill(e: e, c: c) }
+            // Always takes its space, so nothing shifts under the pointer.
+            RemoveIcon { c.q.dismiss(e) }.padding(.vertical, -4).opacity(hover ? 1 : 0).allowsHitTesting(hover)
+            if let otherMethod { Text(otherMethod.short).font(.system(size: 11)).foregroundStyle(.secondary) }
+            Text(t.number).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
         }
     }
 
@@ -409,6 +407,7 @@ struct QueueRow: View {
         var parts = [e.status]
         if e.ci == "pending", let s = e.ciSince { parts.append("CI \(Int(Date().timeIntervalSince(s) / 60))m") }
         if let a = e.approvers, !a.isEmpty { parts.append("✓ \(a.joined(separator: ", "))") }
+        if let otherMethod { parts.append("Merges with: \(otherMethod.label)") }
         return parts.joined(separator: " · ")
     }
 
@@ -417,26 +416,6 @@ struct QueueRow: View {
         if let f = e.failedChecks, !f.isEmpty { lines.append("Failed: \(f.joined(separator: ", "))") }
         lines.append("Click to open on GitHub")
         return lines.joined(separator: "\n")
-    }
-}
-
-// Click to switch this PR to the next merge method its repo allows. Tinted when it differs from the default.
-struct MethodPill: View {
-    let e: Entry
-    @ObservedObject var c: MenuController
-    private var q: Queue { c.q }
-    var body: some View {
-        let how = q.method(e)
-        let custom = how != q.mergeMethod
-        Button { q.nextMethod(e) } label: {
-            Text(how.short)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(custom ? Color.white : Color.secondary)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(custom ? AnyShapeStyle(Brand.gradient) : AnyShapeStyle(Color.primary.opacity(0.08))))
-        }
-        .buttonStyle(.plain)
-        .help("Merges with: \(how.label)\(custom ? "" : " (default)"). Click to switch for this PR.")
     }
 }
 
@@ -652,18 +631,28 @@ struct IconButton: View {
     }
 }
 
-struct RowIcon: View {
-    let symbol: String, help: String
-    var enabled = true
+// Empties one queue. No question first: undo brings it all back.
+struct ClearButton: View {
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            Text("Clear").font(.system(size: 11, weight: .medium)).foregroundStyle(hover ? .primary : .secondary)
+                .padding(.horizontal, 6).padding(.vertical, 4).contentShape(Rectangle())   // easier to hit than the text
+        }
+        .buttonStyle(.plain).padding(.vertical, -4)
+        .onHover { hover = $0 }
+    }
+}
+
+struct RemoveIcon: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22).contentShape(Rectangle())
+            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(enabled ? .secondary : .quaternary)
-        .disabled(!enabled)
-        .help(help).accessibilityLabel(help)
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .help("Remove from queue")
     }
 }
 

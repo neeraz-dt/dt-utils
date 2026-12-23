@@ -14,7 +14,7 @@ It uses the `gh` CLI and your existing `gh` login, so every update and merge is 
 - **Queue across repos.** PRs are grouped by repo, then target branch, each with CI, review and who approved.
 - **Merges for you.** Keeps PRs up to date with their branch, waits for required CI and approval, then merges, one
   PR per branch at a time.
-- **Squash, merge commit or rebase**, with a default and a per-PR switch (the pill on the row).
+- **Squash, merge commit or rebase**, with a default and a per-PR switch (right-click the row).
 - **Works with GitHub's merge queue** on branches that use one.
 - **Drag to reorder**, or turn on Keep order for a branch to merge strictly in list order.
 - **Notifications** with Open PR and Remove from queue buttons.
@@ -73,15 +73,15 @@ close it. The number next to the icon is how many PRs are queued; the icon turns
 
 **At the top**: who `gh` acts as and when it last checked, then **Pause / Resume** (⌘P), **Refresh** (⌘R) and **Settings** (⌘,).
 ⌘Q quits; it asks first while PRs are queued.
-Banners appear under it when something needs you:
+A banner appears under it when something needs you. Only the most urgent one shows, in this order:
 
 | Banner | Means |
 | --- | --- |
 | gh is logged out / gh isn't installed | Every `gh` call fails, so nothing updates or merges. Run the command it shows, then **Check again** |
-| Finish setup | No repos picked yet |
 | Ready to merge for you | New install: nothing merges until you click **Start** |
-| Paused | The queue is paused (the pause button, or Running in Settings → General). **Resume** turns it back on |
+| Paused | The queue is paused (the pause button, or Running in Settings → General). The play button at the top turns it back on |
 | PR Queue x.y is available | **Update** upgrades through Homebrew and relaunches |
+| Finish setup | No repos picked yet |
 
 <p align="center"><img src="docs/panel-logged-out.png" width="380" alt="The panel showing the gh is logged out banner"></p>
 
@@ -99,17 +99,16 @@ Keep order is on for it. Each row shows:
 | --- | --- |
 | ✓ / ✗ / 🕒 / dashed circle | Required CI passed / failed / running / unknown |
 | Small mark on it: ✓ / … / ✗ / ? | Approved (or no review needed) / waiting for review / changes requested / not checked yet |
-| ⚠ | Needs a look: an error, dropped from GitHub's merge queue, or blocked for a reason the app can't see |
-| ⏸ | Paused: the app won't act on it until the reason goes away |
+| Orange text | Why it needs you. The app leaves the PR alone until that goes away |
 
-- One line per PR: marks, title, PR number. When it needs you, a second line in orange says why.
+- One line per PR: marks, title, PR number.
 - Hover a row for its status, how long CI has run, who approved and which checks failed.
 - Click a row to open the PR.
-- The merge pill (**Squash / Merge / Rebase**) shows only on PRs that don't use the default (Settings → Merging), and on hover.
-  Click it to switch to the next method the repo allows.
+- **Squash / Merge / Rebase** next to the number means this PR doesn't use the default (Settings → Merging). Right-click →
+  **Merge With** changes it.
 - Drag a row up or down to reorder it among the PRs into the same branch.
-- Hover also shows **⧉** to copy the PR number and **✕** to remove. ⌘Z brings back what you removed,
-  one at a time, until you close the panel.
+- Hover also shows **✕** to remove. **Clear** above a list removes all of its PRs. ⌘Z undoes a removal or a clear,
+  one step at a time, until you close the panel.
 - Right-click a row for everything it can do: open, copy, merge method, move, remove.
 - Keyboard: **↑ ↓** pick a row, **Return** opens it, **⌫** removes it, **⌘↑ ⌘↓** move it. Rows work with VoiceOver too.
 
@@ -153,7 +152,7 @@ GitHub merges it. If GitHub drops it, the app tells you and doesn't put it back 
 | General | Start at login | Starts the app when you log in |
 | General | Theme | System (default) follows macOS; Light and Dark stay that way |
 | General | Dark theme, Light theme | How dark or how light each theme is, 0 to 90%. Defaults: 75% and 0% |
-| Merging | Default merge method | Squash (default), Merge commit or Rebase. A repo that doesn't allow it uses one it does. Change one PR with the pill on its row (hover it) |
+| Merging | Default merge method | Squash (default), Merge commit or Rebase. A repo that doesn't allow it uses one it does. Change one PR by right-clicking its row |
 | Merging | Keep order | Per target branch. On: merges strictly in list order. Off (default): whichever approved PR is ready first. Lists branches with PRs queued |
 | Repos | Repos | The repos **Your PRs** lists |
 | Notifications | Tell me when | One switch per kind: approved, merged, paused, blocked, auto-added |
@@ -175,9 +174,9 @@ auto-added again).
 | You see | Do |
 | --- | --- |
 | No notifications | System Settings → Notifications → PR Queue → allow |
-| ⚠ "blocked" while approved and CI passed | Open the PR. Common causes: the approval must cover the latest push (the app's update counts as a push), or an unresolved conversation |
+| "GitHub blocks the merge" while approved and CI passed | Open the PR. Common causes: the approval must cover the latest push (the app's update counts as a push), or an unresolved conversation |
 | CI shows – and "couldn't read required checks" | GitHub didn't answer; the app won't act on that branch until it does. Usually clears on the next check |
-| ⚠ "gh timed out" | A `gh` call took over 2 minutes and was stopped. Check `gh auth status` and your network |
+| "gh timed out" | A `gh` call took over 2 minutes and was stopped. Check `gh auth status` and your network |
 | A repo's PRs missing from Your PRs | `gh` can't read that repo (no access, or renamed). Run `gh pr list -R owner/repo` to see why |
 | "Couldn't update with Homebrew" | Installed from source, not the cask: rebuild with `scripts/make-app.sh`, or switch to the cask |
 | App doesn't start after a rebuild | Run `open -a "PR Queue"` again |

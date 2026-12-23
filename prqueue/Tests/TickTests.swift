@@ -327,8 +327,8 @@ extension Queue {
         gh.pr(1, "CLEAN"); gh.pr(2, "CLEAN", base: "pre"); gh.pr(3, "CLEAN", base: "x")
         gh.required["x"] = ["Build"]
         let q = await makeQueue(gh, 1, 2, 3)
-        q.nextMethod(q.entry(2)!)
-        for _ in 1...3 { q.nextMethod(q.entry(3)!) }   // all the way round
+        q.setMethod(q.entry(2)!, .merge)
+        q.setMethod(q.entry(3)!, .merge); q.setMethod(q.entry(3)!, .squash)   // and back
         #expect(q.entry(2)?.mergeMethod == .merge && q.entry(3)?.mergeMethod == nil)
         await q.tick()
         #expect(gh.did.sorted() == ["merge 1", "merge 2 --merge", "merge 3"])
@@ -447,8 +447,7 @@ extension Queue {
         gh.pr(1, "BLOCKED"); gh.allowed = [false, false, true]
         let q = await makeQueue(gh, 1)
         await q.tick()
-        q.nextMethod(q.entry(1)!)
-        #expect(q.method(q.entry(1)!) == .rebase)
+        #expect(q.allowedMethods(q.entry(1)!.repo) == [.rebase] && q.method(q.entry(1)!) == .rebase)
         gh.pr(1, "CLEAN")
         await q.tick()
         #expect(gh.did == ["merge 1 --rebase"])
@@ -480,6 +479,22 @@ extension Queue {
         #expect(!q.running && q.started)
         d.removeObject(forKey: "running"); d.removeObject(forKey: "started")
         #expect(launch().running)
+    }
+
+    // Clear empties one queue only, and one undo puts it all back where it was.
+    @Test func clearQueue() async {
+        for n in 1...5 { gh.pr(n, "BLOCKED", base: n % 2 == 0 ? "pre" : "main") }
+        let q = await makeQueue(gh, 1, 2, 3, 4, 5)
+        await q.tick()
+        let before = q.queued
+        q.dismiss(q.groups.first { $0.items[0].base == "main" }!.items)
+        #expect(q.entries.map(\.base) == ["pre", "pre"] && q.notice?.text == "Removed 3 PRs from main")
+        q.undoRemove()
+        #expect(q.queued == before)
+        q.dismiss(q.entries.filter { $0.base == "main" })
+        await q.add(url(3), check: false)   // one added back by hand: undo returns the other two, once
+        q.undoRemove()
+        #expect(q.queued.sorted() == before)
     }
 
     @Test func undoRemove() async {
