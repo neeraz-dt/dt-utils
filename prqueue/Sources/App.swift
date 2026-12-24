@@ -60,13 +60,13 @@ func runCLI(_ args: [String], timeout: Double = 120) async throws -> Data {
     }.value
 }
 
-// What a notification is about. Each kind but problem can be switched off in Settings → Notifications.
-enum NoteKind: String { case approved, merged, paused, blocked, added, problem }
+// What a notification is about. Each kind can be switched off in Settings → Notifications.
+enum NoteKind: String { case approved, merged, paused, blocked, added }
 
 struct Note {
     let kind: NoteKind
     let text: String
-    var url: String?   // nil: no buttons
+    let url: String
 }
 
 // Banner buttons. "pr" is for PRs still queued; "done" (merged) can only be opened.
@@ -81,8 +81,7 @@ let noteCategories: Set<UNNotificationCategory> = [
 ]
 
 func postNotification(_ note: Note) {
-    let category = note.url == nil ? "" : note.kind == .merged ? "done" : "pr"
-    postNotification(note.text, url: note.url, category: category)
+    postNotification(note.text, url: note.url, category: note.kind == .merged ? "done" : "pr")
 }
 
 // Inside PR Queue.app: real notifications under the app's own name. Run bare (swift run): osascript.
@@ -623,10 +622,8 @@ final class Queue {
     // Links being looked up on GitHub: the panel shows a row for each.
     private(set) var adding: [String] = [] { didSet { if adding != oldValue { onChange() } } }
 
-    // In the panel, and as a notification for when it's closed.
-    private func addFailed(_ why: String) {
-        show(Notice(text: why), seconds: 6); notify(Note(kind: .problem, text: why))
-    }
+    // Only in the panel: that's where links are pasted and dropped.
+    private func addFailed(_ why: String) { show(Notice(text: why), seconds: 6) }
 
     func move(_ url: String, onto e: Entry) { entries = moved(entries, url, onto: e.url); Task { await tick() } }
 

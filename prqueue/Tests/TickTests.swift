@@ -309,7 +309,7 @@ extension Queue {
         await q.add("not a link", check: false)
         #expect(q.queued == ["#1 PR 1", "#2 PR 2"])
         #expect(q.repos == ["o/r", "x/y"])
-        #expect(gh.notes == ["That isn't a PR link"])
+        #expect(q.notice?.text == "That isn't a PR link" && gh.notes.isEmpty)   // told in the panel, not as a notification
     }
 
     // `main` in two repos are separate merge lines: one merge each in the same check.
