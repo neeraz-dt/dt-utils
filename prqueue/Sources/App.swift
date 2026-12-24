@@ -563,6 +563,7 @@ final class Queue {
             let m = repos.flatMap { lists[$0].flatMap { $0 } ?? [] }
             mine = m; mineAt = Date(); browseLoaded = true; onChange()
             mine = await withCI(m); onChange()
+            for r in Set(m.map(\.repo)) { await loadAllowedMethods(r) }   // for the right-click menu in Your PRs
         }
         // Only the grey line uses it, so it doesn't hold up the list.
         if login == nil, let d = try? await gh(["api", "user", "-q", ".login"]) {
@@ -591,15 +592,16 @@ final class Queue {
     }
 
     // From Your PRs: that list already has what the row shows, so it goes in at once and the check follows.
-    func add(_ pr: PRRef) async {
-        guard let base = pr.baseRefName else { return await add(pr.url) }
+    // how: set before the check, which may merge it right away. nil: the default.
+    func add(_ pr: PRRef, with how: MergeMethod? = nil) async {
+        guard let base = pr.baseRefName else { return await add(pr.url, with: how) }
         guard !entries.contains(where: { $0.url == pr.url }) else { return }
         addedAgain(pr.url)
-        entries.append(Entry(url: pr.url, base: base, title: "#\(pr.number) \(pr.title)", review: pr.reviewDecision, ci: pr.ci))
+        entries.append(Entry(url: pr.url, base: base, title: "#\(pr.number) \(pr.title)", review: pr.reviewDecision, ci: pr.ci, mergeMethod: how))
         await tick()
     }
 
-    func add(_ raw: String, check: Bool = true) async {
+    func add(_ raw: String, with how: MergeMethod? = nil, check: Bool = true) async {
         guard let url = prLink(raw), let repo = repoOf(url) else {
             return addFailed("That isn't a PR link")   // not echoed: the clipboard may hold anything
         }
@@ -611,7 +613,7 @@ final class Queue {
         do {
             let i = try await view(url)
             guard !entries.contains(where: { $0.url == url }) else { return }   // added twice while gh was answering
-            entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)"))
+            entries.append(Entry(url: url, base: i.baseRefName, title: "#\(i.number) \(i.title)", mergeMethod: how))
             adding.removeAll { $0 == url }
             if !hasRepo(repo) { repos.append(repo) }   // so Your PRs lists your PRs there too
             if check { await tick() }
@@ -647,10 +649,14 @@ final class Queue {
     func allowedMethods(_ repo: String) -> [MergeMethod] { allowedCache[repo.lowercased()]?.methods ?? MergeMethod.allCases }
 
     // What this PR will merge with: its own choice or the default, unless the repo doesn't allow that.
-    func method(_ e: Entry) -> MergeMethod {
-        let want = e.mergeMethod ?? mergeMethod, allowed = allowedMethods(e.repo)
+    func method(_ e: Entry) -> MergeMethod { method(e.mergeMethod, e.repo) }
+    private func method(_ own: MergeMethod?, _ repo: String) -> MergeMethod {
+        let want = own ?? mergeMethod, allowed = allowedMethods(repo)
         return allowed.contains(want) ? want : allowed[0]
     }
+
+    // What Your PRs offers besides a plain add.
+    func otherMethods(_ repo: String) -> [MergeMethod] { allowedMethods(repo).filter { $0 != method(nil, repo) } }
 
     // The default stores nil, so the PR follows later changes to it.
     func setMethod(_ e: Entry, _ how: MergeMethod) { set(e.url) { $0.mergeMethod = how == mergeMethod ? nil : how } }

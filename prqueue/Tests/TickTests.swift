@@ -334,6 +334,17 @@ extension Queue {
         #expect(gh.did.sorted() == ["merge 1", "merge 2 --merge", "merge 3"])
     }
 
+    // Right-click in Your PRs: the check that follows the add merges at once, already with the chosen method.
+    @Test func addFromListWithMethod() async throws {
+        gh.pr(1, "CLEAN"); gh.allowed = [true, true, false]
+        gh.mine = #"[{"url":"\#(url(1))","number":1,"title":"PR 1","isDraft":false,"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[]}]"#
+        let q = await makeQueue(gh)
+        await q.tick(mineMaxAge: 0)
+        #expect(q.otherMethods("o/r") == [.merge])   // not the default, not what the repo forbids
+        await q.add(try #require(q.mine.first), with: .merge)
+        #expect(gh.did == ["merge 1 --merge"])
+    }
+
     // Keep order is per branch: on for main only, so pre merges whichever is ready.
     @Test func keepOrderPerBranch() async {
         gh.pr(1, "BLOCKED", review: "REVIEW_REQUIRED"); gh.pr(2, "CLEAN")

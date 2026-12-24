@@ -89,7 +89,7 @@ A banner appears under it when something needs you. Only the most urgent one sho
 - **Paste PR link**: copy a PR link, then click. Or drag a link from the browser onto the panel. A link from a repo
   that isn't in your list adds that repo too.
 - **Your PRs**: your open PRs in your repos, by repo. Click **+** to queue one, and its green tick to
-  take it out again.
+  take it out again. Right-click a PR to queue it with a merge method that isn't the default.
   Click a repo's name to fold it; it stays folded next time.
 
 **The queue** is grouped by repo, then target branch (`swift-format › main`). A list icon next to the branch means

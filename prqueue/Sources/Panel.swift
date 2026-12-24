@@ -422,7 +422,7 @@ struct QueueRow: View {
 struct MineRow: View {
     let pr: PRRef
     let queued: Bool
-    let c: MenuController
+    @ObservedObject var c: MenuController   // observed: the menu follows the default merge method
     @State private var hover = false
     var body: some View {
         let t = splitTitle("#\(pr.number) \(pr.title)")
@@ -435,10 +435,9 @@ struct MineRow: View {
             }
             .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
             .accessibilityAction { c.open(pr.url) }
+            .accessibilityActions { menu }
             Spacer()
-            QueueToggle(queued: queued) {
-                if let e = c.q.entries.first(where: { $0.url == pr.url }) { c.q.dismiss(e) } else { Task { await c.q.add(pr) } }
-            }
+            QueueToggle(queued: queued) { if queued { remove() } else { add() } }
         }
         .padding(.leading, 10)
         .frame(height: 44)
@@ -446,6 +445,24 @@ struct MineRow: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { c.open(pr.url) }
+        .contextMenu { menu }
+    }
+
+    private func add(with how: MergeMethod? = nil) { Task { await c.q.add(pr, with: how) } }
+    private func remove() { if let e = c.q.entries.first(where: { $0.url == pr.url }) { c.q.dismiss(e) } }
+
+    @ViewBuilder private var menu: some View {
+        if queued {
+            Button("Remove from Queue", action: remove)
+        } else {
+            Button("Add to Queue") { add() }
+            ForEach(c.q.otherMethods(pr.repo), id: \.self) { how in
+                Button("Add with \(how.label)") { add(with: how) }
+            }
+        }
+        Divider()
+        Button("Open on GitHub") { c.open(pr.url) }
+        Button("Copy Link") { c.copy(pr.url) }
     }
 }
 
